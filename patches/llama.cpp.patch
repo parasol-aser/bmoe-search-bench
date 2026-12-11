@@ -1,0 +1,2680 @@
+diff --git a/ggml/src/ggml-metal/ggml-metal-context.h b/ggml/src/ggml-metal/ggml-metal-context.h
+index b538b1a..d1fda9a 100644
+--- a/ggml/src/ggml-metal/ggml-metal-context.h
++++ b/ggml/src/ggml-metal/ggml-metal-context.h
+@@ -22,6 +22,8 @@ void ggml_metal_synchronize(ggml_metal_t ctx);
+ void ggml_metal_set_tensor_async(ggml_metal_t ctx, struct ggml_tensor * tensor, const void * data, size_t offset, size_t size);
+ void ggml_metal_get_tensor_async(ggml_metal_t ctx, const struct ggml_tensor * tensor, void * data, size_t offset, size_t size);
+ bool ggml_metal_cpy_tensor_async(ggml_metal_t ctx_src, ggml_metal_t ctx_dst, const struct ggml_tensor * src, struct ggml_tensor * dst);
++bool ggml_metal_copy_ranges_async(ggml_metal_t ctx, const struct ggml_tensor * src, struct ggml_tensor * dst, size_t n,
++        const size_t * src_offs, const size_t * dst_offs, const size_t * sizes);
+ 
+ enum ggml_status ggml_metal_graph_compute (ggml_metal_t ctx, struct ggml_cgraph * gf);
+ void             ggml_metal_graph_optimize(ggml_metal_t ctx, struct ggml_cgraph * gf);
+diff --git a/ggml/src/ggml-metal/ggml-metal-context.m b/ggml/src/ggml-metal/ggml-metal-context.m
+index b350677..f9e210a 100644
+--- a/ggml/src/ggml-metal/ggml-metal-context.m
++++ b/ggml/src/ggml-metal/ggml-metal-context.m
+@@ -43,6 +43,14 @@
+ 
+     int debug_graph;
+ 
++    // GGML_METAL_PROFILE=N: commit every N nodes as a command buffer of its own and total the GPU time of each
++    // by what it holds (diagnosis only: it slows the graph down)
++    int prof_chunk;
++    int prof_every;
++    int prof_syncs;
++    NSMutableDictionary * prof_stats; // label -> @[count, gpu seconds]
++    double prof_busy, prof_span, prof_nodes, prof_bufs;
++
+     struct ggml_metal_fusion_info * finfo;
+ 
+     // capture state
+@@ -148,6 +156,12 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
+ 
+         res->use_graph_optimize = true;
+ 
++        res->prof_chunk = getenv("GGML_METAL_PROFILE") ? atoi(getenv("GGML_METAL_PROFILE")) : 0;
++        res->prof_every = getenv("GGML_METAL_PROFILE_EVERY") ? atoi(getenv("GGML_METAL_PROFILE_EVERY")) : 200;
++        res->prof_syncs = 0;
++        res->prof_stats = res->prof_chunk > 0 ? [[NSMutableDictionary alloc] init] : nil;
++        res->prof_busy = res->prof_span = res->prof_nodes = res->prof_bufs = 0;
++
+         if (getenv("GGML_METAL_GRAPH_OPTIMIZE_DISABLE") != NULL) {
+             res->use_graph_optimize = false;
+         }
+@@ -280,6 +294,58 @@ void ggml_metal_synchronize(ggml_metal_t ctx) {
+         }
+     }
+ 
++    if (ctx->prof_chunk > 0 && ctx->cmd_bufs_ext.count > 0) {
++        double t_first = 0, t_last = 0; int n_prof = 0;
++        for (size_t i = 0; i < ctx->cmd_bufs_ext.count; ++i) {
++            id<MTLCommandBuffer> cb = ctx->cmd_bufs_ext[i];
++            if (cb.label == nil || ![cb.label hasPrefix:@"P|"] || [cb status] != MTLCommandBufferStatusCompleted) continue;
++            const double g0 = cb.GPUStartTime, g1 = cb.GPUEndTime;
++            if (n_prof == 0 || g0 < t_first) t_first = g0;
++            if (n_prof == 0 || g1 > t_last)  t_last  = g1;
++            n_prof++;
++            NSArray * parts = [cb.label componentsSeparatedByString:@"|"];
++            NSString * key = parts[2];
++            NSArray * cur = ctx->prof_stats[key];
++            ctx->prof_stats[key] = @[@((cur ? [cur[0] doubleValue] : 0) + 1), @((cur ? [cur[1] doubleValue] : 0) + (g1 - g0))];
++            ctx->prof_busy  += g1 - g0;
++            ctx->prof_nodes += [parts[1] doubleValue];
++            ctx->prof_bufs  += 1;
++        }
++        if (n_prof > 0) {
++            // the time the GPU sat idle between the previous profiled pass and this one
++            static double prev_last = 0, gap_sum = 0; static int gap_n = 0;
++            if (prev_last > 0 && t_first > prev_last && t_first - prev_last < 0.05) { gap_sum += t_first - prev_last; gap_n++; }
++            prev_last = t_last;
++            if (ctx->prof_syncs + 1 >= ctx->prof_every && gap_n > 0) {
++                fprintf(stderr, "metal-profile-gap: GPU idle between passes %.3f ms (mean of %d)\n", 1e3*gap_sum/gap_n, gap_n);
++                gap_sum = 0; gap_n = 0;
++            }
++            ctx->prof_span += t_last - t_first;
++            if (++ctx->prof_syncs >= ctx->prof_every) {
++                extern long ggml_metal_prof_barriers, ggml_metal_prof_kernels;
++                static long barriers0 = 0, kernels0 = 0;
++                fprintf(stderr, "metal-profile[%s chunk=%d]: %d passes: per pass %.1f nodes in %.1f command buffers, GPU span %.3f ms, GPU busy %.3f ms, barriers %.0f, encoded %.0f (all graphs since the last report)\n",
++                        ctx->name, ctx->prof_chunk, ctx->prof_syncs, ctx->prof_nodes/ctx->prof_syncs, ctx->prof_bufs/ctx->prof_syncs,
++                        1e3*ctx->prof_span/ctx->prof_syncs, 1e3*ctx->prof_busy/ctx->prof_syncs,
++                        (double) (ggml_metal_prof_barriers - barriers0)/ctx->prof_syncs, (double) (ggml_metal_prof_kernels - kernels0)/ctx->prof_syncs);
++                barriers0 = ggml_metal_prof_barriers; kernels0 = ggml_metal_prof_kernels;
++                NSArray * keys = [ctx->prof_stats keysSortedByValueUsingComparator:^NSComparisonResult(NSArray * a, NSArray * b) {
++                    return [b[1] compare:a[1]];
++                }];
++                int shown = 0;
++                for (NSString * k in keys) {
++                    NSArray * v = ctx->prof_stats[k];
++                    fprintf(stderr, "metal-profile:   %8.3f ms/pass  %7.1f calls/pass  %6.1f us/call  %s\n", 1e3*[v[1] doubleValue]/ctx->prof_syncs,
++                            [v[0] doubleValue]/ctx->prof_syncs, 1e6*[v[1] doubleValue]/[v[0] doubleValue], [k UTF8String]);
++                    if (++shown >= 400) break;
++                }
++                fflush(stderr);
++                [ctx->prof_stats removeAllObjects];
++                ctx->prof_syncs = 0; ctx->prof_busy = ctx->prof_span = ctx->prof_nodes = ctx->prof_bufs = 0;
++            }
++        }
++    }
++
+     // release any completed extra command buffers
+     if (ctx->cmd_bufs_ext.count > 0) {
+         for (size_t i = 0; i < ctx->cmd_bufs_ext.count; ++i) {
+@@ -415,6 +481,45 @@ void ggml_metal_get_tensor_async(ggml_metal_t ctx, const struct ggml_tensor * te
+     }
+ }
+ 
++// n copies within this context, from bytes of src to bytes of dst (offsets from each tensor's data), in one command
++// buffer: queued after the work already committed to the queue, and before what is committed later, like
++// ggml_metal_set_tensor_async. One blit encoder for all of them instead of a command buffer and two events per copy
++bool ggml_metal_copy_ranges_async(ggml_metal_t ctx, const struct ggml_tensor * src, struct ggml_tensor * dst, size_t n,
++        const size_t * src_offs, const size_t * dst_offs, const size_t * sizes) {
++    @autoreleasepool {
++        struct ggml_metal_buffer_id bid_src = ggml_metal_get_buffer_id(src);
++        struct ggml_metal_buffer_id bid_dst = ggml_metal_get_buffer_id(dst);
++
++        if (bid_src.metal == nil || bid_dst.metal == nil) {
++            return false;
++        }
++        if (n == 0) {
++            return true;
++        }
++
++        id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
++        id<MTLCommandBuffer> cmd_buf = [queue commandBuffer];
++        id<MTLBlitCommandEncoder> encoder = [cmd_buf blitCommandEncoder];
++
++        for (size_t i = 0; i < n; ++i) {
++            [encoder copyFromBuffer:bid_src.metal
++                       sourceOffset:bid_src.offs + src_offs[i]
++                           toBuffer:bid_dst.metal
++                  destinationOffset:bid_dst.offs + dst_offs[i]
++                               size:sizes[i]];
++        }
++
++        [encoder endEncoding];
++        [cmd_buf commit];
++
++        [ctx->cmd_bufs_ext addObject:cmd_buf];
++        ctx->cmd_buf_last = cmd_buf;
++
++        [cmd_buf retain];
++    }
++    return true;
++}
++
+ bool ggml_metal_cpy_tensor_async(ggml_metal_t ctx_src, ggml_metal_t ctx_dst, const struct ggml_tensor * src, struct ggml_tensor * dst) {
+     @autoreleasepool {
+         struct ggml_metal_buffer_id bid_src = ggml_metal_get_buffer_id(src);
+@@ -566,8 +671,24 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
+         // with one command buffer thread (the default), encode the graph in chunks and commit each chunk as soon as it
+         // is encoded, so the GPU runs a chunk while the next one is encoded. the path below lets the GPU wait while the
+         // last 90% of the nodes are encoded. the abort callback and the capture keep the path below
+-        if (n_cb == 1 && ctx->abort_callback == NULL && !use_capture) {
+-            const int n_nodes_chunk = 256;
++        if (ctx->prof_chunk > 0 && getenv("GGML_METAL_PROFILE_DUMP") != NULL) {
++            static int dumped = 0;
++            // GGML_METAL_PROFILE_DUMP=1: the first full pass; =N: the first graph of exactly N nodes
++            const int want = atoi(getenv("GGML_METAL_PROFILE_DUMP"));
++            if (dumped < 1 && (want > 1 ? gf->n_nodes == want : gf->n_nodes > 3000)) {
++                dumped++;
++                for (int i = 0; i < gf->n_nodes; ) {
++                    const int f = ggml_metal_fusion_max(gf, i);
++                    const struct ggml_tensor * nd = ggml_graph_node(gf, i);
++                    fprintf(stderr, "metal-dump %d: %d x%d %s [%lld,%lld,%lld] %s <-", dumped, i, f, ggml_op_desc(nd), (long long) nd->ne[0], (long long) nd->ne[1], (long long) nd->ne[2], nd->name);
++                    for (int k = 0; k < 4 && nd->src[k]; ++k) fprintf(stderr, " %s:%s", nd->src[k]->name, ggml_type_name(nd->src[k]->type));
++                    fprintf(stderr, "\n");
++                    i += f > 0 ? f : 1;
++                }
++            }
++        }
++        if ((n_cb == 1 || ctx->prof_chunk > 0) && ctx->abort_callback == NULL && !use_capture) {
++            const int n_nodes_chunk = ctx->prof_chunk > 0 ? ctx->prof_chunk : 256;
+ 
+             for (int i0 = 0; i0 < gf->n_nodes; ) {
+                 // a fusion cannot span two command buffers, so a chunk ends at the end of a fusable group
+@@ -581,6 +702,23 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
+                 [cmd_buf retain];
+                 [cmd_buf enqueue];
+ 
++                static int prof_min = -1;
++                if (prof_min < 0) {
++                    prof_min = getenv("GGML_METAL_PROFILE_MIN") ? atoi(getenv("GGML_METAL_PROFILE_MIN")) : 0;
++                }
++                // GGML_METAL_PROFILE_MIN: profile only the graphs of at least that many nodes
++                if (ctx->prof_chunk > 0 && gf->n_nodes >= prof_min) {
++                    // what the buffer holds: its first node's op, the type of the weights it reads, and its name
++                    // with the layer numbers taken out, so a layer's nodes total over the layers
++                    const struct ggml_tensor * nd = ggml_graph_node(gf, i0);
++                    const struct ggml_tensor * w = nd->src[0] && nd->src[0]->op == GGML_OP_NONE ? nd->src[0] : (nd->src[1] ? nd->src[1] : nd->src[0]);
++                    char nm[64]; int o = 0;
++                    for (const char * c = nd->name; *c && o < 48; ++c) { if (*c >= '0' && *c <= '9') { if (o == 0 || nm[o-1] != '#') nm[o++] = '#'; } else if (*c != '|') nm[o++] = *c; }
++                    nm[o] = 0;
++                    cmd_buf.label = [NSString stringWithFormat:@"P|%d|%s x%d %s rows=%lld %s", i1 - i0, ggml_op_desc(nd), i1 - i0,
++                                     w ? ggml_type_name(w->type) : "-", (long long) nd->ne[1], nm];
++                }
++
+                 ggml_metal_op_t ctx_op = ggml_metal_op_init(ctx->dev, cmd_buf, gf, ctx->finfo, i0, i1,
+                         ctx->use_concurrency, false, ctx->debug_graph);
+ 
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+index c4e6ded..b27ea52 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -231,6 +231,34 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_concat(ggml_meta
+     return res;
+ }
+ 
++ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ew_chain(ggml_metal_library_t lib, const int * ops, int n_ops) {
++    char base[256];
++    char name[256];
++
++    int op[GGML_METAL_EW_STEPS];
++    for (int i = 0; i < GGML_METAL_EW_STEPS; ++i) {
++        op[i] = i < n_ops ? ops[i] : OP_EW_NONE;
++    }
++
++    snprintf(base, 256, "kernel_ew_chain_f32");
++    snprintf(name, 256, "%s_ops=%d_%d_%d_%d", base, op[0], op[1], op[2], op[3]);
++
++    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
++    if (!res.pipeline) {
++        ggml_metal_cv_t cv = ggml_metal_cv_init();
++
++        for (int i = 0; i < GGML_METAL_EW_STEPS; ++i) {
++            ggml_metal_cv_set_int16(cv, op[i], FC_EW_CHAIN + i);
++        }
++
++        res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
++
++        ggml_metal_cv_free(cv);
++    }
++
++    return res;
++}
++
+ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_unary(ggml_metal_library_t lib, const ggml_tensor * op) {
+     char base[256];
+     char name[256];
+@@ -588,6 +616,27 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_dsv4_hc(ggml_met
+     return res;
+ }
+ 
++ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_dsv4_hc_post_norm(ggml_metal_library_t lib, bool comb) {
++    const char * base = "kernel_dsv4_hc_post_rms_mul_f32";
++
++    char name[256];
++    snprintf(name, 256, "%s_comb=%d", base, comb ? 1 : 0);
++
++    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
++    if (!res.pipeline) {
++        ggml_metal_cv_t cv = ggml_metal_cv_init();
++        ggml_metal_cv_set_bool(cv, comb, FC_DSV4_HC + 1);
++
++        res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
++
++        ggml_metal_cv_free(cv);
++    }
++
++    res.smem = 32*sizeof(float);
++
++    return res;
++}
++
+ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_conv(
+         ggml_metal_library_t lib, const ggml_tensor * op, int32_t nc, bool use_silu) {
+     GGML_ASSERT(op->src[0]->type == GGML_TYPE_F32);
+@@ -910,19 +959,19 @@ static ggml_metal_mma_tiling ggml_metal_op_mul_mat_mma_tiling(const ggml_tensor
+ }
+ 
+ // the pipeline for the tiling, with fewer simdgroups when the device cannot run that many threads
+-ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma_auto(ggml_metal_library_t lib, const ggml_tensor * op, bool add) {
++ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma_auto(ggml_metal_library_t lib, const ggml_tensor * op, bool add, bool epi) {
+     ggml_metal_mma_tiling tiling = ggml_metal_op_mul_mat_mma_tiling(op);
+ 
+-    auto pipeline = ggml_metal_library_get_pipeline_mul_mv_mma(lib, op, tiling.nsg, tiling.nt, tiling.rt, add);
++    auto pipeline = ggml_metal_library_get_pipeline_mul_mv_mma(lib, op, tiling.nsg, tiling.nt, tiling.rt, add, epi);
+     while (tiling.nsg > 1 && ggml_metal_pipeline_max_theads_per_threadgroup(pipeline) < tiling.nsg*32) {
+         tiling.nsg /= 2;
+-        pipeline = ggml_metal_library_get_pipeline_mul_mv_mma(lib, op, tiling.nsg, tiling.nt, tiling.rt, add);
++        pipeline = ggml_metal_library_get_pipeline_mul_mv_mma(lib, op, tiling.nsg, tiling.nt, tiling.rt, add, epi);
+     }
+ 
+     return pipeline;
+ }
+ 
+-ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma(ggml_metal_library_t lib, const ggml_tensor * op, int nsg, int nt, int rt, bool add) {
++ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma(ggml_metal_library_t lib, const ggml_tensor * op, int nsg, int nt, int rt, bool add, bool epi) {
+     char base[256];
+     char name[256];
+ 
+@@ -938,7 +987,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma(ggml_
+     const int ne00 = ggml_metal_mul_mv_mma_kind(tsrc0, rt) != GGML_METAL_MMA_KIND_GEN ? op->src[0]->ne[0] : 0;
+ 
+     snprintf(base, 256, "kernel_mul_mv_mma_%s_%s_nt%d_rt%d", ggml_type_name(tsrc0), ggml_type_name(tsrc1), nt, rt);
+-    snprintf(name, 256, "%s_nsg=%d_ne12=%d_r2=%d_r3=%d_ne00=%d_add=%d", base, nsg, ne12, r2, r3, ne00, add);
++    snprintf(name, 256, "%s_nsg=%d_ne12=%d_r2=%d_r3=%d_ne00=%d_add=%d_epi=%d", base, nsg, ne12, r2, r3, ne00, add, epi);
+ 
+     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+     if (!res.pipeline) {
+@@ -950,6 +999,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma(ggml_
+         ggml_metal_cv_set_int16(cv, (int16_t) r2,   FC_MUL_MV_MMA + 2);
+         ggml_metal_cv_set_int16(cv, (int16_t) r3,   FC_MUL_MV_MMA + 3);
+         ggml_metal_cv_set_bool (cv, add,            FC_MUL_MV_MMA + 5);
++        ggml_metal_cv_set_bool (cv, epi,            FC_MUL_MV_MMA + 6);
+ 
+         res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
+ 
+@@ -1039,7 +1089,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
+     return res;
+ }
+ 
+-ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_metal_library_t lib, const ggml_tensor * op) {
++ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_metal_library_t lib, const ggml_tensor * op, bool epi) {
+     GGML_TENSOR_LOCALS( int32_t, ne0, op->src[0], ne);
+     GGML_TENSOR_LOCALS( int32_t, ne1, op->src[1], ne);
+ 
+@@ -1110,7 +1160,9 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
+             } break;
+         case GGML_TYPE_Q8_0:
+             {
+-                nsg = N_SG_Q8_0;
++                // each simdgroup takes 8 blocks per step: on a short row (K=256, the hyper-connection gates) the
++                // extra simdgroups would only add zeros, so drop them and let the row pairs spread over more threadgroups
++                nsg = std::min(N_SG_Q8_0, std::max(1, (ne00/32 + 7)/8));
+                 nr0 = N_R0_Q8_0;
+                 smem = 32*sizeof(float)*N_R0_Q8_0;
+             } break;
+@@ -1260,7 +1312,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
+     const int16_t r3 = (int16_t) (ne13 / ne03);
+ 
+     snprintf(base, 256, "kernel_mul_mv_%s_%s%s", ggml_type_name(tsrc0), ggml_type_name(tsrc1), suffix);
+-    snprintf(name, 256, "%s_nsg=%d_ne12=%d_r2=%d_r3=%d_split=%d", base, nsg, ne12, r2, r3, split);
++    snprintf(name, 256, "%s_nsg=%d_ne12=%d_r2=%d_r3=%d_split=%d_epi=%d", base, nsg, ne12, r2, r3, split, epi);
+ 
+     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+     if (!res.pipeline) {
+@@ -1271,6 +1323,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
+         ggml_metal_cv_set_int16(cv, r2,             FC_MUL_MV + 3);
+         ggml_metal_cv_set_int16(cv, r3,             FC_MUL_MV + 4);
+         ggml_metal_cv_set_bool (cv, split,          FC_MUL_MV + 5);
++        ggml_metal_cv_set_bool (cv, epi,            FC_MUL_MV + 6);
+ 
+         res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
+ 
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.h b/ggml/src/ggml-metal/ggml-metal-device.h
+index c0466d6..2f99176 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.h
++++ b/ggml/src/ggml-metal/ggml-metal-device.h
+@@ -128,6 +128,7 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_soft_max
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_lightning_indexer (ggml_metal_library_t lib, const struct ggml_tensor * op);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k_mask        (ggml_metal_library_t lib, const struct ggml_tensor * op, bool fill, bool has_score, bool has_blocks, bool has_extra, bool vec);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_dsv4_hc           (ggml_metal_library_t lib, const struct ggml_tensor * op);
++struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_dsv4_hc_post_norm(ggml_metal_library_t lib, bool comb);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_conv          (ggml_metal_library_t lib, const struct ggml_tensor * op, int32_t nc, bool use_silu);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_conv_batched  (ggml_metal_library_t lib, const struct ggml_tensor * op, int ssm_conv_bs, int32_t nc, bool use_silu);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_scan          (ggml_metal_library_t lib, const struct ggml_tensor * op, bool tail);
+@@ -136,10 +137,10 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_rwkv
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net   (ggml_metal_library_t lib, const struct ggml_tensor * op);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_solve_tri         (ggml_metal_library_t lib, const struct ggml_tensor * op);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_ext        (ggml_metal_library_t lib, const struct ggml_tensor * op, int nsg, int nxpsg, int r1ptg);
+-struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma        (ggml_metal_library_t lib, const struct ggml_tensor * op, int nsg, int nt, int rt, bool add);
+-struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma_auto   (ggml_metal_library_t lib, const struct ggml_tensor * op, bool add);
++struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma        (ggml_metal_library_t lib, const struct ggml_tensor * op, int nsg, int nt, int rt, bool add, bool epi);
++struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma_auto   (ggml_metal_library_t lib, const struct ggml_tensor * op, bool add, bool epi);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm            (ggml_metal_library_t lib, const struct ggml_tensor * op);
+-struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv            (ggml_metal_library_t lib, const struct ggml_tensor * op);
++struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv            (ggml_metal_library_t lib, const struct ggml_tensor * op, bool epi);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id_map0    (ggml_metal_library_t lib, int ne02, int ne20);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id_zero    (ggml_metal_library_t lib);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id         (ggml_metal_library_t lib, const struct ggml_tensor * op);
+@@ -162,6 +163,7 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_l2_norm
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_group_norm        (ggml_metal_library_t lib, const struct ggml_tensor * op);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_norm              (ggml_metal_library_t lib, const struct ggml_tensor * op, int32_t n_fuse);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_norm_scale        (ggml_metal_library_t lib, const struct ggml_tensor * op);
++struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ew_chain          (ggml_metal_library_t lib, const int * ops, int n_ops);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_rope              (ggml_metal_library_t lib, const struct ggml_tensor * op);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_im2col            (ggml_metal_library_t lib, const struct ggml_tensor * op);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_conv_transpose_1d (ggml_metal_library_t lib, const struct ggml_tensor * op);
+diff --git a/ggml/src/ggml-metal/ggml-metal-fusion.cpp b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+index 7b55a30..db5b19d 100644
+--- a/ggml/src/ggml-metal/ggml-metal-fusion.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+@@ -2,11 +2,13 @@
+ 
+ #include "ggml-metal-common.h"
+ #include "ggml-metal-device.h"
++#include "ggml-metal-impl.h"
+ 
+ #include "ggml-backend-impl.h"
+ 
+ #include <algorithm>
+ #include <cstddef>
++#include <cstdlib>
+ #include <cstring>
+ #include <set>
+ #include <string>
+@@ -811,6 +813,267 @@ static bool ggml_metal_fusion_check_mul_mat_add(
+         (add->data == res->data || !ggml_metal_fusion_overlap(add, res));
+ }
+ 
++// element-wise chain ---------------------------------------------------------
++
++int ggml_metal_fusion_ew_step(const ggml_tensor * node) {
++    switch (node->op) {
++        case GGML_OP_SCALE: return OP_UNARY_NUM_SCALE;
++        case GGML_OP_ADD:   return OP_EW_ADD;
++        case GGML_OP_MUL:   return OP_EW_MUL;
++        case GGML_OP_UNARY:
++            switch (ggml_get_unary_op(node)) {
++                case GGML_UNARY_OP_SIGMOID:  return OP_UNARY_NUM_SIGMOID;
++                case GGML_UNARY_OP_SILU:     return OP_UNARY_NUM_SILU;
++                case GGML_UNARY_OP_SOFTPLUS: return OP_UNARY_NUM_SOFTPLUS;
++                default: return -1;
++            }
++        default: return -1;
++    }
++}
++
++const ggml_tensor * ggml_metal_fusion_ew_operand(const ggml_tensor * node, const ggml_tensor * prev) {
++    if (node->op != GGML_OP_ADD && node->op != GGML_OP_MUL) {
++        return nullptr;
++    }
++    if (prev == nullptr) {
++        return node->src[1];
++    }
++    return node->src[0] == prev ? node->src[1] : node->src[0];
++}
++
++// true if every dimension of t is the one of dst, or 1
++static bool ggml_metal_fusion_ew_broadcasts(const ggml_tensor * t, const ggml_tensor * dst) {
++    for (int d = 0; d < GGML_MAX_DIMS; ++d) {
++        if (t->ne[d] != dst->ne[d] && t->ne[d] != 1) {
++            return false;
++        }
++    }
++    return true;
++}
++
++// SCALE / UNARY / ADD / MUL x N: each node reads the previous one, once; the chain value and every operand
++// broadcast to the last node, which is the only output. the kernel computes the whole chain per output element,
++// so an operand that is not the shape of the output must not share its memory
++static bool ggml_metal_fusion_check_ew_chain(
++        const ggml_metal_fusion       * fusion,
++        const ggml_tensor * const     * nodes,
++        const ggml_cgraph             * gf,
++        const int                     * node_idxs,
++              int                       idx,
++              ggml_metal_fusion_mode    mode) {
++    const int n = (int) fusion->ops.size();
++
++    // GGML_METAL_EW_CHAIN_DISABLE: every step as its own kernel, to compare answers and timings
++    static const bool disabled = getenv("GGML_METAL_EW_CHAIN_DISABLE") != nullptr;
++
++    if (disabled || n < 2 || n > GGML_METAL_EW_STEPS) {
++        return false;
++    }
++
++    const ggml_tensor * dst = nodes[n - 1];
++
++    const ggml_tensor * operands[GGML_METAL_EW_STEPS + 1];
++    int n_operands = 0;
++
++    operands[n_operands++] = nodes[0]->src[0];
++
++    for (int j = 0; j < n; ++j) {
++        const ggml_tensor * node = nodes[j];
++        const ggml_tensor * prev = j > 0 ? nodes[j - 1] : nullptr;
++
++        if (ggml_metal_fusion_ew_step(node) < 0 || node->type != GGML_TYPE_F32) {
++            return false;
++        }
++
++        const bool binary = node->op == GGML_OP_ADD || node->op == GGML_OP_MUL;
++
++        if (j > 0) {
++            // the chain value enters a node exactly once
++            const int uses = (node->src[0] == prev ? 1 : 0) + (binary && node->src[1] == prev ? 1 : 0);
++            if (uses != 1) {
++                return false;
++            }
++        }
++
++        if (binary) {
++            operands[n_operands++] = ggml_metal_fusion_ew_operand(node, prev);
++        }
++
++        if (!ggml_metal_fusion_ew_broadcasts(node, dst)) {
++            return false;
++        }
++    }
++
++    for (int k = 0; k < n_operands; ++k) {
++        const ggml_tensor * t = operands[k];
++        if (t == nullptr || t->type != GGML_TYPE_F32 || !ggml_metal_fusion_ew_broadcasts(t, dst)) {
++            return false;
++        }
++        // an operand produced inside the chain would be elided
++        for (int j = 0; j < n; ++j) {
++            for (const ggml_tensor * v = t; v; v = v->view_src) {
++                if (v == nodes[j]) {
++                    return false;
++                }
++            }
++        }
++    }
++
++    // the intermediate nodes are elided: nothing outside the chain may read them
++    const int out = node_idxs[idx + n - 1];
++    if (!ggml_can_fuse_subgraph_ext(gf, node_idxs + idx, n, fusion->ops.data(), &out, 1)) {
++        return false;
++    }
++
++    if (mode == GGML_METAL_FUSION_STRUCTURAL) {
++        return true;
++    }
++
++    for (int k = 0; k < n_operands; ++k) {
++        if (!ggml_are_same_shape(operands[k], dst) && ggml_metal_fusion_overlap(operands[k], dst)) {
++            return false;
++        }
++    }
++
++    return true;
++}
++
++// DSV4_HC_POST + RMS_NORM + MUL. The post step's output stays a real output (the next post step reads it); the
++// norm's own output is elided.
++static bool ggml_metal_fusion_check_hc_post_norm(
++        const ggml_metal_fusion       * fusion,
++        const ggml_tensor * const     * nodes,
++        const ggml_cgraph             * gf,
++        const int                     * node_idxs,
++              int                       idx,
++              ggml_metal_fusion_mode    mode) {
++    // GGML_METAL_HC_POST_NORM_DISABLE: the three kernels apart, to compare answers and timings
++    static const bool disabled = getenv("GGML_METAL_HC_POST_NORM_DISABLE") != nullptr;
++    if (disabled) {
++        return false;
++    }
++
++    const ggml_tensor * hc_post = nodes[0];
++    const ggml_tensor * norm    = nodes[1];
++    const ggml_tensor * mul     = nodes[2];
++
++    const ggml_tensor * x        = hc_post->src[0];
++    const ggml_tensor * residual = hc_post->src[1];
++    const ggml_tensor * post     = hc_post->src[2];
++    const ggml_tensor * comb     = hc_post->src[3];
++
++    if (norm->src[0] != hc_post || (mul->src[0] == norm) == (mul->src[1] == norm)) {
++        return false;
++    }
++    const ggml_tensor * weight = mul->src[0] == norm ? mul->src[1] : mul->src[0];
++
++    for (const ggml_tensor * t : { hc_post, norm, mul, x, residual, post, weight }) {
++        if (t->type != GGML_TYPE_F32) {
++            return false;
++        }
++    }
++    if (comb && comb->type != GGML_TYPE_F32) {
++        return false;
++    }
++
++    // the kernel walks rows of float4
++    const int64_t n_embd = hc_post->ne[0];
++    if (n_embd % 4 != 0 || hc_post->ne[1] != 4 || hc_post->ne[3] != 1 || residual->ne[1] != 4 ||
++        !ggml_are_same_shape(norm, hc_post) || !ggml_are_same_shape(mul, hc_post) || weight->ne[0] != n_embd ||
++        weight->ne[3] != 1 || (weight->ne[1] != 1 && weight->ne[1] != 4) ||
++        (weight->ne[2] != 1 && weight->ne[2] != hc_post->ne[2])) {
++        return false;
++    }
++    for (const ggml_tensor * t : { hc_post, mul, x, residual, weight }) {
++        if (t->nb[0] != sizeof(float)) {
++            return false;
++        }
++    }
++    for (const ggml_tensor * v = weight; v; v = v->view_src) {
++        if (v == hc_post || v == norm) {
++            return false;
++        }
++    }
++
++    // the norm's output is elided: only the MUL may read it
++    const int outs[2] = { node_idxs[idx], node_idxs[idx + 2] };
++    if (!ggml_can_fuse_subgraph_ext(gf, node_idxs + idx, 3, fusion->ops.data(), outs, 2)) {
++        return false;
++    }
++
++    if (mode == GGML_METAL_FUSION_STRUCTURAL) {
++        return true;
++    }
++
++    // a threadgroup writes its stream while the others still read their inputs: the outputs may share memory
++    // with no input, but for the post step written over its residual, stream for stream (and then only without
++    // the combination, which reads every stream)
++    for (const ggml_tensor * in : { x, post, weight, comb }) {
++        if (in && (ggml_metal_fusion_overlap(in, hc_post) || ggml_metal_fusion_overlap(in, mul))) {
++            return false;
++        }
++    }
++    if (ggml_metal_fusion_overlap(residual, mul) || ggml_metal_fusion_overlap(hc_post, mul)) {
++        return false;
++    }
++    if (ggml_metal_fusion_overlap(residual, hc_post)) {
++        if (comb || residual->data != hc_post->data || residual->nb[1] != hc_post->nb[1] || residual->nb[2] != hc_post->nb[2]) {
++            return false;
++        }
++    }
++
++    return true;
++}
++
++// MUL_MAT + (VIEW) + SCALE + SILU: the product stays a real output, the SCALE's is elided. The kernels that carry the
++// epilogue are the Q8_0 mat-vec and the few-row MMA ones; the encoder falls back if the product takes another.
++static bool ggml_metal_fusion_check_mul_mat_silu(
++        const ggml_metal_fusion       * fusion,
++        const ggml_tensor * const     * nodes,
++        const ggml_cgraph             * gf,
++        const int                     * node_idxs,
++              int                       idx,
++              ggml_metal_fusion_mode    mode) {
++    // GGML_METAL_MUL_MAT_SILU_DISABLE: the kernels apart, to compare answers and timings
++    static const bool disabled = getenv("GGML_METAL_MUL_MAT_SILU_DISABLE") != nullptr;
++    if (disabled) {
++        return false;
++    }
++
++    const ggml_tensor * mm    = nodes[0];
++    const ggml_tensor * scale = nodes[1];
++    const ggml_tensor * silu  = nodes[2];
++
++    if (silu->src[0] != scale || ggml_get_unary_op(silu) != GGML_UNARY_OP_SILU ||
++        mm->type != GGML_TYPE_F32 || scale->type != GGML_TYPE_F32 || silu->type != GGML_TYPE_F32 ||
++        mm->src[0]->type != GGML_TYPE_Q8_0 || mm->src[1]->type != GGML_TYPE_F32) {
++        return false;
++    }
++
++    // the SCALE reads the first rows of the product, directly or through one view of it
++    const ggml_tensor * in = scale->src[0];
++    if (in != mm && (in->op != GGML_OP_VIEW || in->src[0] != mm || in->view_src != mm || in->view_offs != 0)) {
++        return false;
++    }
++    if (in->ne[0] > mm->ne[0] || in->ne[1] != mm->ne[1] || in->nb[0] != sizeof(float) || in->nb[1] != mm->nb[1] ||
++        mm->ne[2] != 1 || mm->ne[3] != 1 || in->ne[2] != 1 || in->ne[3] != 1 ||
++        !ggml_are_same_shape(scale, in) || !ggml_are_same_shape(silu, in) || !ggml_is_contiguous(silu) || !ggml_is_contiguous(mm)) {
++        return false;
++    }
++
++    const int outs[2] = { node_idxs[idx], node_idxs[idx + 2] };
++    if (!ggml_can_fuse_subgraph_ext(gf, node_idxs + idx, 3, fusion->ops.data(), outs, 2)) {
++        return false;
++    }
++
++    if (mode == GGML_METAL_FUSION_STRUCTURAL) {
++        return true;
++    }
++
++    return !ggml_metal_fusion_overlap(silu, mm) && !ggml_metal_fusion_overlap(silu, mm->src[0]) &&
++        !ggml_metal_fusion_overlap(silu, mm->src[1]);
++}
++
+ // ---- patterns ------------------------------------------------------------
+ 
+ static const std::vector<ggml_op> ops_norm_mul         = { GGML_OP_NORM, GGML_OP_MUL };
+@@ -820,6 +1083,11 @@ static const std::vector<ggml_op> ops_rms_norm_mul     = { GGML_OP_RMS_NORM, GGM
+ static const std::vector<ggml_op> ops_rms_norm_mul_add = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD };
+ static const std::vector<ggml_op> ops_rms_norm_scale   = { GGML_OP_RMS_NORM, GGML_OP_SCALE };
+ 
++static const std::vector<ggml_op> ops_hc_post_rms_norm_mul = { GGML_OP_DSV4_HC_POST, GGML_OP_RMS_NORM, GGML_OP_MUL };
++
++static const std::vector<ggml_op> ops_mul_mat_view_scale_silu = { GGML_OP_MUL_MAT, GGML_OP_VIEW, GGML_OP_SCALE, GGML_OP_UNARY };
++static const std::vector<ggml_op> ops_mul_mat_scale_silu      = { GGML_OP_MUL_MAT, GGML_OP_SCALE, GGML_OP_UNARY };
++
+ static const std::vector<ggml_op> ops_add_2 = { GGML_OP_ADD, GGML_OP_ADD };
+ static const std::vector<ggml_op> ops_add_3 = { GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD };
+ static const std::vector<ggml_op> ops_add_4 = { GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD };
+@@ -862,6 +1130,13 @@ static const std::vector<ggml_op> ops_moe_reduce_8 = {
+ 
+ static const std::vector<ggml_op> ops_mul_mat_add = { GGML_OP_MUL_MAT, GGML_OP_ADD };
+ 
++static const std::vector<ggml_op> ops_ew_scale_unary       = { GGML_OP_SCALE, GGML_OP_UNARY };
++static const std::vector<ggml_op> ops_ew_scale_unary_scale = { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE };
++static const std::vector<ggml_op> ops_ew_unary_scale       = { GGML_OP_UNARY, GGML_OP_SCALE };
++static const std::vector<ggml_op> ops_ew_unary_mul         = { GGML_OP_UNARY, GGML_OP_MUL };
++static const std::vector<ggml_op> ops_ew_unary_mul_add     = { GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD };
++static const std::vector<ggml_op> ops_ew_add_unary_mul     = { GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_MUL };
++
+ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
+     { GGML_METAL_FUSION_NORM_MUL,     ops_norm_mul,         {}, false, ggml_metal_fusion_check_norm },
+     { GGML_METAL_FUSION_NORM_MUL_ADD, ops_norm_mul_add,     {}, false, ggml_metal_fusion_check_norm },
+@@ -911,6 +1186,16 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
+     { GGML_METAL_FUSION_SSM_CONV_SILU, ops_ssm_conv_silu, {}, false, ggml_metal_fusion_check_ssm_conv_silu },
+ 
+     { GGML_METAL_FUSION_MUL_MAT_ADD, ops_mul_mat_add, {}, false, ggml_metal_fusion_check_mul_mat_add },
++
++    { GGML_METAL_FUSION_HC_POST_NORM, ops_hc_post_rms_norm_mul, {0}, true, ggml_metal_fusion_check_hc_post_norm },
++    { GGML_METAL_FUSION_MUL_MAT_SILU, ops_mul_mat_view_scale_silu, {0}, true, ggml_metal_fusion_check_mul_mat_silu },
++    { GGML_METAL_FUSION_MUL_MAT_SILU, ops_mul_mat_scale_silu,      {0}, true, ggml_metal_fusion_check_mul_mat_silu },
++    { GGML_METAL_FUSION_EW_CHAIN, ops_ew_scale_unary,       {}, true, ggml_metal_fusion_check_ew_chain },
++    { GGML_METAL_FUSION_EW_CHAIN, ops_ew_scale_unary_scale, {}, true, ggml_metal_fusion_check_ew_chain },
++    { GGML_METAL_FUSION_EW_CHAIN, ops_ew_unary_scale,       {}, true, ggml_metal_fusion_check_ew_chain },
++    { GGML_METAL_FUSION_EW_CHAIN, ops_ew_unary_mul,         {}, true, ggml_metal_fusion_check_ew_chain },
++    { GGML_METAL_FUSION_EW_CHAIN, ops_ew_unary_mul_add,     {}, true, ggml_metal_fusion_check_ew_chain },
++    { GGML_METAL_FUSION_EW_CHAIN, ops_ew_add_unary_mul,     {}, true, ggml_metal_fusion_check_ew_chain },
+ };
+ 
+ // ---- alloc deps -----------------------------------------------------------
+diff --git a/ggml/src/ggml-metal/ggml-metal-fusion.h b/ggml/src/ggml-metal/ggml-metal-fusion.h
+index 5d994c2..954f785 100644
+--- a/ggml/src/ggml-metal/ggml-metal-fusion.h
++++ b/ggml/src/ggml-metal/ggml-metal-fusion.h
+@@ -43,6 +43,9 @@ typedef enum ggml_metal_fusion_id {
+     GGML_METAL_FUSION_MOE_REDUCE,   // MUL + expert VIEWs + ADD chain (MoE output reduction)
+     GGML_METAL_FUSION_SSM_CONV_SILU, // SSM_CONV + UNARY (silu)
+     GGML_METAL_FUSION_MUL_MAT_ADD,  // MUL_MAT + ADD (residual added in the few-row MMA store)
++    GGML_METAL_FUSION_EW_CHAIN,     // SCALE / UNARY / ADD / MUL x N (N in [2, 4]), one value per output element
++    GGML_METAL_FUSION_HC_POST_NORM, // DSV4_HC_POST + RMS_NORM + MUL: the post step and the norm of its output
++    GGML_METAL_FUSION_MUL_MAT_SILU, // MUL_MAT + SCALE + SILU of its first rows, written in the product's store
+ } ggml_metal_fusion_id;
+ 
+ struct ggml_metal_fusion; // defined in ggml-metal-fusion.cpp
+@@ -83,6 +86,12 @@ void ggml_metal_fusion_info_stats_reset(      struct ggml_metal_fusion_info * fi
+ int  ggml_metal_fusion_info_stats_get  (const struct ggml_metal_fusion_info * finfo, const char ** labels, uint64_t * counts, int n);
+ void ggml_metal_fusion_info_labels_init(      struct ggml_metal_fusion_info * finfo);
+ 
++// element-wise chain: the kernel step of a node (OP_UNARY_NUM_* or OP_EW_*), -1 if the node cannot be a step
++int ggml_metal_fusion_ew_step(const struct ggml_tensor * node);
++
++// element-wise chain: the operand a binary step reads beside the chain value `prev` (the first step: src[1])
++const struct ggml_tensor * ggml_metal_fusion_ew_operand(const struct ggml_tensor * node, const struct ggml_tensor * prev);
++
+ // compute phase: longest fusion starting at idx (a position in node_idxs) that matches in `mode` on a device with
+ // props. returns the matching pattern (nullptr if no fusion) and sets *n_out to the number of nodes consumed.
+ const ggml_metal_fusion * ggml_metal_fusion_next(
+diff --git a/ggml/src/ggml-metal/ggml-metal-impl.h b/ggml/src/ggml-metal/ggml-metal-impl.h
+index c0042a8..8eeb5df 100644
+--- a/ggml/src/ggml-metal/ggml-metal-impl.h
++++ b/ggml/src/ggml-metal/ggml-metal-impl.h
+@@ -132,6 +132,7 @@
+ #define FC_MUL_MV_MMA                  2300
+ #define FC_TOP_K_MASK                  2400
+ #define FC_GROUP_NORM                  2500
++#define FC_EW_CHAIN                    2600
+ 
+ // op-specific constants
+ #define OP_FLASH_ATTN_EXT_NQPSG 8
+@@ -252,6 +253,23 @@ typedef struct {
+     float    max;
+ } ggml_metal_kargs_unary;
+ 
++// element-wise chain: up to GGML_METAL_EW_STEPS steps applied to one value per output element.
++// operand 0 is the chain input; step s, when binary, reads operand s + 1. every operand broadcasts to dst
++#define GGML_METAL_EW_STEPS 4
++#define OP_EW_NONE 0
++#define OP_EW_ADD  1
++#define OP_EW_MUL  2
++
++typedef struct {
++    int32_t  ne[4];
++    uint64_t nb[4];
++    int32_t  nes[4*(GGML_METAL_EW_STEPS + 1)];
++    uint64_t nbs[4*(GGML_METAL_EW_STEPS + 1)];
++    float    scale[GGML_METAL_EW_STEPS];
++    float    bias[GGML_METAL_EW_STEPS];
++    uint32_t zero; // always 0, and unknown to the shader compiler: see EW_OPAQUE
++} ggml_metal_kargs_ew_chain;
++
+ typedef struct {
+     int32_t  ne00;
+     int32_t  ne01;
+@@ -557,6 +575,10 @@ typedef struct {
+     int32_t  nr0;
+     int16_t  r2;
+     int16_t  r3;
++    float    epi_scale; // the store epilogue (FC_mul_mv_epi / FC_mul_mv_mma_epi): silu(epi_scale*y + epi_bias) of
++    float    epi_bias;  // the first epi_rows output rows, written beside the product
++    int32_t  epi_rows;
++    uint32_t epi_zero;  // always 0, and unknown to the shader compiler: keeps the steps rounding as their own kernels do
+ } ggml_metal_kargs_mul_mv;
+ 
+ typedef struct {
+@@ -578,6 +600,10 @@ typedef struct {
+     int32_t  ne1;
+     int16_t  r2;
+     int16_t  r3;
++    float    epi_scale; // the store epilogue (FC_mul_mv_epi / FC_mul_mv_mma_epi): silu(epi_scale*y + epi_bias) of
++    float    epi_bias;  // the first epi_rows output rows, written beside the product
++    int32_t  epi_rows;
++    uint32_t epi_zero;  // always 0, and unknown to the shader compiler: keeps the steps rounding as their own kernels do
+ } ggml_metal_kargs_mul_mv_ext;
+ 
+ typedef struct {
+@@ -1414,6 +1440,29 @@ typedef struct {
+     uint64_t nb_d2;
+ } ggml_metal_kargs_dsv4_hc_post;
+ 
++// DSV4_HC_POST + RMS_NORM + MUL as one kernel: the post step's own arguments, then the norm's
++typedef struct {
++    int32_t  n_embd;
++    int32_t  n_tokens;
++    uint64_t nb_x1;
++    uint64_t nb_r1;
++    uint64_t nb_r2;
++    uint64_t nb_p0;
++    uint64_t nb_p1;
++    uint64_t nb_c0;
++    uint64_t nb_c1;
++    uint64_t nb_c2;
++    uint64_t nb_h1; // the post step's output
++    uint64_t nb_h2;
++    uint64_t nb_d1; // the normalised output
++    uint64_t nb_d2;
++    int32_t  ne_w1; // the norm weight
++    int32_t  ne_w2;
++    uint64_t nb_w1;
++    uint64_t nb_w2;
++    float    eps;
++} ggml_metal_kargs_dsv4_hc_post_norm;
++
+ typedef struct {
+     int32_t  ne00;
+     int32_t  ne01;
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index c4c4f94..12b3272 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -156,7 +156,12 @@ int ggml_metal_op_n_nodes(ggml_metal_op_t ctx) {
+     return ctx->n_nodes();
+ }
+ 
++// profile: the memory barriers and the kernels encoded so far (read by the context when GGML_METAL_PROFILE is set)
++long ggml_metal_prof_barriers = 0;
++long ggml_metal_prof_kernels  = 0;
++
+ static bool ggml_metal_op_concurrency_reset(ggml_metal_op_t ctx) {
++    ggml_metal_prof_barriers++;
+     if (!ctx->mem_ranges) {
+         return true;
+     }
+@@ -549,6 +554,40 @@ int ggml_metal_op_encode(ggml_metal_op_t ctx, int idx) {
+     }
+ 
+     int res = ggml_metal_op_encode_impl(ctx, idx);
++    ggml_metal_prof_kernels++;
++
++    // timing experiment (the results stay the same): encode a second time every node whose op is listed in
++    // GGML_METAL_DOUBLE_OPS (",OP,OP,", or "*" for all), to read what a class of kernels costs inside a real
++    // pass. a node that writes over one of its inputs is left alone: its second run would not be the first
++    {
++        static const char * dbl = getenv("GGML_METAL_DOUBLE_OPS");
++        if (dbl != nullptr) {
++            const ggml_tensor * first = ctx->node(idx);
++            const ggml_tensor * last  = ctx->node(idx + res - 1);
++            char key[96];
++            snprintf(key, sizeof(key), ",%s,", ggml_op_desc(first));
++            bool again = (dbl[0] == '*' || strstr(dbl, key) != nullptr) && (first->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 &&
++                         !ggml_is_empty(first) && !ggml_op_is_empty(first->op);
++            for (int j = 0; j < res && again; ++j) {
++                const ggml_tensor * nd = ctx->node(idx + j);
++                for (int k = 0; k < GGML_MAX_SRC && nd->src[k]; ++k) {
++                    const ggml_tensor * sr = nd->src[k];
++                    bool inside = false;
++                    for (int q = 0; q < j; ++q) {
++                        inside = inside || sr == ctx->node(idx + q) || sr->view_src == ctx->node(idx + q);
++                    }
++                    // state tensors (a CPY into a cache, GDN's write-through) and in-place results
++                    if (!inside && (sr->data == last->data || sr->data == nd->data || nd->view_src != nullptr)) {
++                        again = false;
++                    }
++                }
++            }
++            if (again) {
++                ggml_metal_op_encode_impl(ctx, idx);
++            }
++        }
++    }
++
+     if (idx + res > ctx->n_nodes()) {
+         GGML_ABORT("fusion error: nodes spanning multiple encoders have been fused. this indicates a bug in the fusion logic %s",
+                 "https://github.com/ggml-org/llama.cpp/pull/14849");
+@@ -818,9 +857,88 @@ int ggml_metal_op_acc(ggml_metal_op_t ctx, int idx) {
+     return 1;
+ }
+ 
++// a chain of element-wise steps as one kernel (GGML_METAL_FUSION_EW_CHAIN); n is the number of fused nodes
++static int ggml_metal_op_ew_chain(ggml_metal_op_t ctx, int idx, int n) {
++    ggml_metal_library_t lib = ctx->lib;
++    ggml_metal_encoder_t enc = ctx->enc;
++
++    const ggml_tensor * dst = ctx->node(idx + n - 1);
++
++    ggml_metal_kargs_ew_chain args = {};
++
++    const ggml_tensor * operands[GGML_METAL_EW_STEPS + 1];
++    int ops[GGML_METAL_EW_STEPS];
++
++    for (int k = 0; k <= GGML_METAL_EW_STEPS; ++k) {
++        operands[k] = nullptr;
++    }
++
++    operands[0] = ctx->node(idx)->src[0];
++
++    for (int j = 0; j < n; ++j) {
++        const ggml_tensor * node = ctx->node(idx + j);
++
++        ops[j] = ggml_metal_fusion_ew_step(node);
++
++        args.scale[j] = node->op == GGML_OP_SCALE ? ggml_get_op_params_f32(node, 0) : 0.0f;
++        args.bias[j]  = node->op == GGML_OP_SCALE ? ggml_get_op_params_f32(node, 1) : 0.0f;
++
++        operands[j + 1] = ggml_metal_fusion_ew_operand(node, j > 0 ? ctx->node(idx + j - 1) : nullptr);
++    }
++
++    for (int d = 0; d < 4; ++d) {
++        args.ne[d] = dst->ne[d];
++        args.nb[d] = dst->nb[d];
++    }
++
++    for (int k = 0; k <= GGML_METAL_EW_STEPS; ++k) {
++        // an unused slot reads nothing; it is bound to the chain input so every buffer argument is set
++        const ggml_tensor * t = operands[k] ? operands[k] : operands[0];
++        for (int d = 0; d < 4; ++d) {
++            args.nes[4*k + d] = t->ne[d];
++            args.nbs[4*k + d] = t->nb[d];
++        }
++    }
++
++    // the fused nodes read operands the first node does not: account for them before the kernel is encoded
++    for (int j = 1; j < n; ++j) {
++        if (!ggml_metal_op_concurrency_check(ctx, ctx->node(idx + j))) {
++            ggml_metal_op_concurrency_reset(ctx);
++
++            break;
++        }
++    }
++
++    auto pipeline = ggml_metal_library_get_pipeline_ew_chain(lib, ops, n);
++
++    ggml_metal_encoder_set_pipeline(enc, pipeline);
++    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
++    for (int k = 0; k <= GGML_METAL_EW_STEPS; ++k) {
++        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(operands[k] ? operands[k] : operands[0]), 1 + k);
++    }
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(dst), 2 + GGML_METAL_EW_STEPS);
++
++    const int nth_max = MIN(256, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
++    const int nth = MIN(args.ne[0], nth_max);
++    const int nk0 = (args.ne[0] + nth - 1)/nth;
++
++    ggml_metal_encoder_dispatch_threadgroups(enc, nk0*args.ne[1], args.ne[2], args.ne[3], nth, 1, 1);
++
++    return n;
++}
++
+ int ggml_metal_op_unary(ggml_metal_op_t ctx, int idx) {
+     ggml_tensor * op = ctx->node(idx);
+ 
++    if (ctx->use_fusion() && (op->op == GGML_OP_UNARY || op->op == GGML_OP_SCALE)) {
++        int n = 1;
++        const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n);
++        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_EW_CHAIN) {
++            ctx->count_fusions(fusion);
++            return ggml_metal_op_ew_chain(ctx, idx, n);
++        }
++    }
++
+     // the sigmoid and sqrt(softplus) TOPK_MOE fusions anchor at the gating unary node
+     if (op->op == GGML_OP_UNARY && ctx->use_fusion() &&
+         (ggml_get_unary_op(op) == GGML_UNARY_OP_SOFTPLUS || ggml_get_unary_op(op) == GGML_UNARY_OP_SIGMOID)) {
+@@ -1560,9 +1678,91 @@ int ggml_metal_op_top_k_mask(ggml_metal_op_t ctx, int idx) {
+     return 1;
+ }
+ 
++// DSV4_HC_POST + RMS_NORM + MUL as one kernel (ggml_metal_fusion_check_hc_post_norm)
++static int ggml_metal_op_dsv4_hc_post_norm(ggml_metal_op_t ctx, int idx) {
++    ggml_tensor * op   = ctx->node(idx);
++    ggml_tensor * norm = ctx->node(idx + 1);
++    ggml_tensor * mul  = ctx->node(idx + 2);
++
++    ggml_metal_encoder_t enc = ctx->enc;
++
++    const ggml_tensor * x        = op->src[0];
++    const ggml_tensor * residual = op->src[1];
++    const ggml_tensor * post     = op->src[2];
++    const ggml_tensor * comb     = op->src[3];
++    const ggml_tensor * weight   = mul->src[0] == norm ? mul->src[1] : mul->src[0];
++
++    ggml_metal_kargs_dsv4_hc_post_norm args = {
++        /*.n_embd   =*/ (int32_t) op->ne[0],
++        /*.n_tokens =*/ (int32_t) op->ne[2],
++        /*.nb_x1    =*/ x->nb[1],
++        /*.nb_r1    =*/ residual->nb[1],
++        /*.nb_r2    =*/ residual->nb[2],
++        /*.nb_p0    =*/ post->nb[0],
++        /*.nb_p1    =*/ post->nb[1],
++        /*.nb_c0    =*/ comb ? comb->nb[0] : 0,
++        /*.nb_c1    =*/ comb ? comb->nb[1] : 0,
++        /*.nb_c2    =*/ comb ? comb->nb[2] : 0,
++        /*.nb_h1    =*/ op->nb[1],
++        /*.nb_h2    =*/ op->nb[2],
++        /*.nb_d1    =*/ mul->nb[1],
++        /*.nb_d2    =*/ mul->nb[2],
++        /*.ne_w1    =*/ (int32_t) weight->ne[1],
++        /*.ne_w2    =*/ (int32_t) weight->ne[2],
++        /*.nb_w1    =*/ weight->nb[1],
++        /*.nb_w2    =*/ weight->nb[2],
++        /*.eps      =*/ ggml_get_op_params_f32(norm, 0),
++    };
++
++    // the fused nodes read and write what the first node does not: account for them before the kernel is encoded
++    for (int j = 1; j < 3; ++j) {
++        if (!ggml_metal_op_concurrency_check(ctx, ctx->node(idx + j))) {
++            ggml_metal_op_concurrency_reset(ctx);
++
++            break;
++        }
++    }
++
++    auto pipeline = ggml_metal_library_get_pipeline_dsv4_hc_post_norm(ctx->lib, comb != nullptr);
++
++    // the threads of kernel_rms_norm_fuse_impl, so the sums are taken in its order
++    const int n4 = args.n_embd/4;
++    int nth = 32;
++    while (nth < n4 && nth < ggml_metal_pipeline_max_theads_per_threadgroup(pipeline)) {
++        nth *= 2;
++    }
++    nth = std::min(nth, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
++    nth = std::min(nth, (n4 + 31)/32*32);
++
++    ggml_metal_encoder_set_pipeline(enc, pipeline);
++    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(x),        1);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(residual), 2);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(post),     3);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(comb ? comb : post), 4);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(weight),   5);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),       6);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(mul),      7);
++
++    ggml_metal_encoder_set_threadgroup_memory_size(enc, pipeline.smem, 0);
++
++    ggml_metal_encoder_dispatch_threadgroups(enc, 4, args.n_tokens, 1, nth, 1, 1);
++
++    return 3;
++}
++
+ int ggml_metal_op_dsv4_hc(ggml_metal_op_t ctx, int idx) {
+     ggml_tensor * op = ctx->node(idx);
+ 
++    if (op->op == GGML_OP_DSV4_HC_POST && ctx->use_fusion()) {
++        int n = 1;
++        const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n);
++        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_HC_POST_NORM) {
++            ctx->count_fusions(fusion);
++            return ggml_metal_op_dsv4_hc_post_norm(ctx, idx);
++        }
++    }
++
+     ggml_metal_encoder_t enc = ctx->enc;
+     auto pipeline = ggml_metal_library_get_pipeline_dsv4_hc(ctx->lib, op);
+ 
+@@ -2642,7 +2842,21 @@ static int ggml_metal_op_mul_mat_mma(ggml_metal_op_t ctx, int idx) {
+         res = dst->src[0] == op ? dst->src[1] : dst->src[0];
+     }
+ 
+-    auto pipeline = ggml_metal_library_get_pipeline_mul_mv_mma_auto(lib, op, fuse_add);
++    // or the store writes silu(scale*y + bias) of the first rows beside the product
++    const int n_epi = fuse_add ? 1 : ggml_metal_op_try_fusion(ctx, idx, GGML_METAL_FUSION_MUL_MAT_SILU);
++    const ggml_tensor * epi = n_epi > 1 ? ctx->node(idx + n_epi - 1) : nullptr;
++
++    if (epi) {
++        for (int j = 1; j < n_epi; ++j) {
++            if (!ggml_metal_op_concurrency_check(ctx, ctx->node(idx + j))) {
++                ggml_metal_op_concurrency_reset(ctx);
++
++                break;
++            }
++        }
++    }
++
++    auto pipeline = ggml_metal_library_get_pipeline_mul_mv_mma_auto(lib, op, fuse_add, epi != nullptr);
+ 
+     ggml_metal_kargs_mul_mv_ext args = {
+         /*.ne00  =*/ ne00,
+@@ -2663,6 +2877,10 @@ static int ggml_metal_op_mul_mat_mma(ggml_metal_op_t ctx, int idx) {
+         /*.ne1   =*/ ne1,
+         /*.r2    =*/ (int16_t) (ne12/ne02),
+         /*.r3    =*/ (int16_t) (ne13/ne03),
++        /*.epi_scale =*/ epi ? ggml_get_op_params_f32(ctx->node(idx + 1), 0) : 1.0f,
++        /*.epi_bias  =*/ epi ? ggml_get_op_params_f32(ctx->node(idx + 1), 1) : 0.0f,
++        /*.epi_rows  =*/ epi ? (int32_t) epi->ne[0] : 0,
++        /*.epi_zero  =*/ 0,
+     };
+ 
+     ggml_metal_encoder_set_pipeline(enc, pipeline);
+@@ -2671,6 +2889,7 @@ static int ggml_metal_op_mul_mat_mma(ggml_metal_op_t ctx, int idx) {
+     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 2);
+     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(dst),        3);
+     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(res),        4);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(epi ? epi : dst), 5);
+ 
+     ggml_metal_encoder_set_threadgroup_memory_size(enc, pipeline.smem, 0);
+ 
+@@ -2679,7 +2898,7 @@ static int ggml_metal_op_mul_mat_mma(ggml_metal_op_t ctx, int idx) {
+ 
+     ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + rows0 - 1)/rows0, (ne11 + rows1 - 1)/rows1, ne12*ne13, 32, pipeline.nsg, 1);
+ 
+-    return n_fuse;
++    return epi ? n_epi : n_fuse;
+ }
+ 
+ // the generic mat-vec kernel, or its 2-row Q4_0 variant if nc
+@@ -2698,7 +2917,21 @@ static int ggml_metal_op_mul_mat_mv(ggml_metal_op_t ctx, int idx) {
+     const int16_t r2 = ne12/ne02;
+     const int16_t r3 = ne13/ne03;
+ 
+-    auto pipeline = ggml_metal_library_get_pipeline_mul_mv(lib, op);
++    // the Q8_0 kernel's store can write silu(scale*y + bias) of the first rows beside the product
++    const int n_epi = op->src[0]->type == GGML_TYPE_Q8_0 ? ggml_metal_op_try_fusion(ctx, idx, GGML_METAL_FUSION_MUL_MAT_SILU) : 1;
++    const ggml_tensor * epi = n_epi > 1 ? ctx->node(idx + n_epi - 1) : nullptr;
++
++    if (epi) {
++        for (int j = 1; j < n_epi; ++j) {
++            if (!ggml_metal_op_concurrency_check(ctx, ctx->node(idx + j))) {
++                ggml_metal_op_concurrency_reset(ctx);
++
++                break;
++            }
++        }
++    }
++
++    auto pipeline = ggml_metal_library_get_pipeline_mul_mv(lib, op, epi != nullptr);
+ 
+     const int nr0 = pipeline.nr0;
+     const int nr1 = pipeline.nr1;
+@@ -2726,6 +2959,10 @@ static int ggml_metal_op_mul_mat_mv(ggml_metal_op_t ctx, int idx) {
+         /*.nr0  =*/ nr0,
+         /*.r2   =*/ r2,
+         /*.r3   =*/ r3,
++        /*.epi_scale =*/ epi ? ggml_get_op_params_f32(ctx->node(idx + 1), 0) : 1.0f,
++        /*.epi_bias  =*/ epi ? ggml_get_op_params_f32(ctx->node(idx + 1), 1) : 0.0f,
++        /*.epi_rows  =*/ epi ? (int32_t) epi->ne[0] : 0,
++        /*.epi_zero  =*/ 0,
+     };
+ 
+     ggml_metal_encoder_set_pipeline(enc, pipeline);
+@@ -2733,6 +2970,7 @@ static int ggml_metal_op_mul_mat_mv(ggml_metal_op_t ctx, int idx) {
+     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), 1);
+     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 2);
+     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         3);
++    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(epi ? epi : op), 4);
+ 
+     ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
+ 
+@@ -2745,7 +2983,7 @@ static int ggml_metal_op_mul_mat_mv(ggml_metal_op_t ctx, int idx) {
+         ggml_metal_encoder_dispatch_threadgroups(enc, ((ne01 + nr0*nsg - 1)/(nr0*nsg)), ((ne11 + nr1 - 1)/nr1), ne12*ne13, 32, nsg, 1);
+     }
+ 
+-    return 1;
++    return n_epi;
+ }
+ 
+ int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
+@@ -4386,6 +4624,11 @@ int ggml_metal_op_bin(ggml_metal_op_t ctx, int idx) {
+             return ggml_metal_op_snake_fused(ctx, idx);
+         }
+ 
++        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_EW_CHAIN) {
++            ctx->count_fusions(fusion);
++            return ggml_metal_op_ew_chain(ctx, idx, n);
++        }
++
+         // MoE output reduction: experts * weights -> weighted sum
+         if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_MOE_REDUCE) {
+             ctx->count_fusions(fusion);
+diff --git a/ggml/src/ggml-metal/ggml-metal.cpp b/ggml/src/ggml-metal/ggml-metal.cpp
+index 2f28b4e..50f4da8 100644
+--- a/ggml/src/ggml-metal/ggml-metal.cpp
++++ b/ggml/src/ggml-metal/ggml-metal.cpp
+@@ -615,6 +615,18 @@ static void ggml_backend_metal_get_tensor_async(ggml_backend_t backend, const gg
+     ggml_metal_get_tensor_async(ctx, tensor, data, offset, size);
+ }
+ 
++// exported as "ggml_backend_copy_ranges_async" (see ggml_backend_metal_get_proc_address): n copies on the backend from
++// bytes of src to bytes of dst, offsets from each tensor's data, queued in order with the backend's other work;
++// false (nothing queued) where the backend or a buffer is not Metal
++static bool ggml_backend_metal_copy_ranges_async(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, size_t n,
++        const size_t * src_offs, const size_t * dst_offs, const size_t * sizes) {
++    if (!ggml_backend_is_metal(backend) || src->buffer == NULL || dst->buffer == NULL ||
++            !ggml_backend_buffer_is_metal(src->buffer) || !ggml_backend_buffer_is_metal(dst->buffer)) {
++        return false;
++    }
++    return ggml_metal_copy_ranges_async((ggml_metal_t) backend->context, src, dst, n, src_offs, dst_offs, sizes);
++}
++
+ static bool ggml_backend_metal_cpy_tensor_async(ggml_backend_t backend_src, ggml_backend_t backend_dst, const ggml_tensor * src, ggml_tensor * dst) {
+     if (!ggml_backend_is_metal(backend_src) || !ggml_backend_is_metal(backend_dst)) {
+         return false;
+@@ -1078,6 +1090,9 @@ static void * ggml_backend_metal_get_proc_address(ggml_backend_reg_t reg, const
+     if (strcmp(name, "ggml_backend_fusion_set_enabled") == 0) {
+         return (void *)ggml_backend_metal_fusion_set_enabled;
+     }
++    if (strcmp(name, "ggml_backend_copy_ranges_async") == 0) {
++        return (void *)ggml_backend_metal_copy_ranges_async;
++    }
+     if (strcmp(name, "ggml_backend_buffer_get_host_base") == 0) {
+         return (void *)ggml_metal_buffer_get_host_base;
+     }
+diff --git a/ggml/src/ggml-metal/kernels/misc.metal b/ggml/src/ggml-metal/kernels/misc.metal
+index 51b435a..f4da46a 100644
+--- a/ggml/src/ggml-metal/kernels/misc.metal
++++ b/ggml/src/ggml-metal/kernels/misc.metal
+@@ -909,6 +909,87 @@ kernel void kernel_dsv4_hc_post_f32(
+     }
+ }
+ 
++constant bool FC_dsv4_hc_post_comb [[function_constant(FC_DSV4_HC + 1)]];
++
++// DSV4_HC_POST, then RMS_NORM and MUL of its output, as one kernel: the residual streams are written and normalised
++// in the pass that computes them, so the norm does not wait on a kernel of its own. One threadgroup owns one stream
++// of one token; the sums are taken in the order kernel_rms_norm_fuse_impl<float4> takes them.
++kernel void kernel_dsv4_hc_post_rms_mul_f32(
++        constant ggml_metal_kargs_dsv4_hc_post_norm & args,
++        device const char * x,
++        device const char * residual,
++        device const char * post,
++        device const char * comb,
++        device const char * weight,
++        device       char * dst_hc,
++        device       char * dst,
++        threadgroup float * shmem_f32 [[threadgroup(0)]],
++        uint3   tgpig[[threadgroup_position_in_grid]],
++        ushort3 tpitg[[thread_position_in_threadgroup]],
++        ushort  sgitg[[simdgroup_index_in_threadgroup]],
++        ushort  tiisg[[thread_index_in_simdgroup]],
++        ushort3   ntg[[threads_per_threadgroup]]) {
++    constexpr ushort hc = 4;
++
++    if (sgitg == 0) {
++        shmem_f32[tiisg] = 0.0f;
++    }
++
++    const int idst = tgpig.x;
++    const int it   = tgpig.y;
++    const int n4   = args.n_embd/4;
++
++    const float p = *(device const float *) (post + idst*args.nb_p0 + it*args.nb_p1);
++
++    float c[hc];
++    if (FC_dsv4_hc_post_comb) {
++        FOR_UNROLL (ushort isrc = 0; isrc < hc; ++isrc) {
++            c[isrc] = *(device const float *) (comb + idst*args.nb_c0 + isrc*args.nb_c1 + it*args.nb_c2);
++        }
++    }
++
++    device const float4 * x4 = (device const float4 *) (x + it*args.nb_x1);
++    device const char   * rb = residual + it*args.nb_r2;
++    device       float4 * h4 = (device       float4 *) (dst_hc + idst*args.nb_h1 + it*args.nb_h2);
++
++    float sumf = 0.0f;
++
++    for (int i = tpitg.x; i < n4; i += ntg.x) {
++        float4 v;
++        if (FC_dsv4_hc_post_comb) {
++            v = x4[i]*p;
++            FOR_UNROLL (ushort isrc = 0; isrc < hc; ++isrc) {
++                v = fma(((device const float4 *) (rb + isrc*args.nb_r1))[i], float4(c[isrc]), v);
++            }
++        } else {
++            v = x4[i]*p + ((device const float4 *) (rb + idst*args.nb_r1))[i];
++        }
++        h4[i] = v;
++        sumf += dot(v, v);
++    }
++    sumf = simd_sum(sumf);
++
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    if (tiisg == 0) {
++        shmem_f32[sgitg] = sumf;
++    }
++
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    sumf = shmem_f32[tiisg];
++    sumf = simd_sum(sumf);
++
++    const float mean  = sumf/args.n_embd;
++    const float scale = 1.0f/sqrt(mean + args.eps);
++
++    device const float4 * w4 = (device const float4 *) (weight + (idst%args.ne_w1)*args.nb_w1 + (it%args.ne_w2)*args.nb_w2);
++    device       float4 * y4 = (device       float4 *) (dst + idst*args.nb_d1 + it*args.nb_d2);
++    for (int i = tpitg.x; i < n4; i += ntg.x) {
++        y4[i] = (h4[i]*scale)*w4[i];
++    }
++}
++
+ constant bool FC_top_k_mask_has_score  [[function_constant(FC_TOP_K_MASK + 0)]];
+ constant bool FC_top_k_mask_has_blocks [[function_constant(FC_TOP_K_MASK + 1)]];
+ constant bool FC_top_k_mask_has_extra  [[function_constant(FC_TOP_K_MASK + 2)]];
+diff --git a/ggml/src/ggml-metal/kernels/mul_mv.metal b/ggml/src/ggml-metal/kernels/mul_mv.metal
+index 1d6123f..d8194e0 100644
+--- a/ggml/src/ggml-metal/kernels/mul_mv.metal
++++ b/ggml/src/ggml-metal/kernels/mul_mv.metal
+@@ -584,17 +584,38 @@ void kernel_mul_mv_q8_0_f32_impl(
+     helper_mv_reduce_and_write<NR0>(dst_f32, sumf, r0, args.ne01, tiisg, sgitg, shmem);
+ }
+ 
++// the store epilogue: the thread that wrote a row of the product also writes silu(scale*row + bias) of it to dst2, so
++// a SCALE + SILU of the product does not wait on a kernel of its own
++constant bool FC_mul_mv_epi [[function_constant(FC_MUL_MV + 6)]];
++
+ [[host_name("kernel_mul_mv_q8_0_f32")]]
+ kernel void kernel_mul_mv_q8_0_f32(
+         constant ggml_metal_kargs_mul_mv & args,
+         device const char * src0,
+         device const char * src1,
+         device       char * dst,
++        device       char * dst2,
+         threadgroup  char * shmem [[threadgroup(0)]],
+         uint3  tgpig[[threadgroup_position_in_grid]],
+         ushort tiisg[[thread_index_in_simdgroup]],
+         ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+     kernel_mul_mv_q8_0_f32_impl<N_R0_Q8_0, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg);
++
++    if (FC_mul_mv_epi && tiisg == 0 && sgitg == 0) {
++        const int r1 = tgpig.y;
++        const int im = tgpig.z;
++
++        device const float * y = (device const float *) dst  + (uint64_t)im*args.ne0*args.ne1 + (uint64_t)r1*args.ne0;
++        device       float * e = (device       float *) dst2 + (uint64_t)r1*args.epi_rows;
++
++        for (short row = 0; row < N_R0_Q8_0; ++row) {
++            const int r = tgpig.x*N_R0_Q8_0 + row;
++            if (r < args.epi_rows && r < args.ne01) {
++                const float v = as_type<float>(as_type<uint>(args.epi_scale*y[r] + args.epi_bias) ^ args.epi_zero);
++                e[r] = v / (1 + exp(-v));
++            }
++        }
++    }
+ }
+ 
+ // mat-vec kernel processing in chunks of float4
+diff --git a/ggml/src/ggml-metal/kernels/mul_mv_mma.metal b/ggml/src/ggml-metal/kernels/mul_mv_mma.metal
+index 287834e..f874d3f 100644
+--- a/ggml/src/ggml-metal/kernels/mul_mv_mma.metal
++++ b/ggml/src/ggml-metal/kernels/mul_mv_mma.metal
+@@ -7,6 +7,7 @@ constant short FC_mul_mv_mma_r2   [[function_constant(FC_MUL_MV_MMA + 2)]];
+ constant short FC_mul_mv_mma_r3   [[function_constant(FC_MUL_MV_MMA + 3)]];
+ constant int   FC_mul_mv_mma_ne00 [[function_constant(FC_MUL_MV_MMA + 4)]];
+ constant bool  FC_mul_mv_mma_add  [[function_constant(FC_MUL_MV_MMA + 5)]];
++constant bool  FC_mul_mv_mma_epi  [[function_constant(FC_MUL_MV_MMA + 6)]];
+ 
+ // a lane of a few-row MMA tile: A fragment row fm, B fragment columns fn and fn + 1
+ struct mul_mv_mma_tile {
+@@ -70,6 +71,7 @@ inline void mul_mv_mma_store(
+         constant ggml_metal_kargs_mul_mv_ext & args,
+         device const char * src2,
+         device char * dst,
++        device char * dst2,
+         threadgroup char * shmem,
+         thread const mul_mv_mma_tile & tile, ushort tiisg, ushort sgitg) {
+     const short NSG = FC_mul_mv_mma_nsg;
+@@ -105,6 +107,12 @@ inline void mul_mv_mma_store(
+         if (r0 < args.ne01 && r1 < args.ne11) {
+             const uint64_t i = (uint64_t) r1*args.ne0 + r0;
+             dst_f32[i] = FC_mul_mv_mma_add ? sum + res_f32[i] : sum;
++
++            // the store epilogue, as in kernel_mul_mv_q8_0_f32
++            if (FC_mul_mv_mma_epi && r0 < args.epi_rows) {
++                const float v = as_type<float>(as_type<uint>(args.epi_scale*sum + args.epi_bias) ^ args.epi_zero);
++                ((device float *) dst2)[(uint64_t) r1*args.epi_rows + r0] = v / (1 + exp(-v));
++            }
+         }
+     }
+ }
+@@ -204,6 +212,7 @@ kernel void kernel_mul_mv_mma_blk(
+         device const char * src1,
+         device       char * dst,
+         device const char * src2,
++        device       char * dst2,
+         threadgroup  char * shmem [[threadgroup(0)]],
+         uint3  tgpig[[threadgroup_position_in_grid]],
+         ushort tiisg[[thread_index_in_simdgroup]],
+@@ -298,7 +307,7 @@ kernel void kernel_mul_mv_mma_blk(
+         }
+     }
+ 
+-    mul_mv_mma_store<NT, RT>(acc, args, src2, dst, shmem, tile, tiisg, sgitg);
++    mul_mv_mma_store<NT, RT>(acc, args, src2, dst, dst2, shmem, tile, tiisg, sgitg);
+ }
+ 
+ typedef decltype(kernel_mul_mv_mma_blk<4, 1, mul_mv_mma_q4_0>) mul_mv_mma_t;
+@@ -381,6 +390,7 @@ kernel void kernel_mul_mv_mma_q5_K_f32(
+         device const char * src1,
+         device       char * dst,
+         device const char * src2,
++        device       char * dst2,
+         threadgroup  char * shmem [[threadgroup(0)]],
+         uint3  tgpig[[threadgroup_position_in_grid]],
+         ushort tiisg[[thread_index_in_simdgroup]],
+@@ -491,7 +501,7 @@ kernel void kernel_mul_mv_mma_q5_K_f32(
+         }
+     }
+ 
+-    mul_mv_mma_store<NT, RT>(acc, args, src2, dst, shmem, tile, tiisg, sgitg);
++    mul_mv_mma_store<NT, RT>(acc, args, src2, dst, dst2, shmem, tile, tiisg, sgitg);
+ }
+ 
+ template [[host_name("kernel_mul_mv_mma_q5_K_f32_nt1_rt1")]] kernel mul_mv_mma_t kernel_mul_mv_mma_q5_K_f32<1, 1>;
+@@ -510,6 +520,7 @@ kernel void kernel_mul_mv_mma_gen(
+         device const char * src1,
+         device       char * dst,
+         device const char * src2,
++        device       char * dst2,
+         threadgroup  char * shmem [[threadgroup(0)]],
+         uint3  tgpig[[threadgroup_position_in_grid]],
+         ushort tiisg[[thread_index_in_simdgroup]],
+@@ -581,7 +592,7 @@ kernel void kernel_mul_mv_mma_gen(
+         }
+     }
+ 
+-    mul_mv_mma_store<NT, RT>(acc, args, src2, dst, shmem, tile, tiisg, sgitg);
++    mul_mv_mma_store<NT, RT>(acc, args, src2, dst, dst2, shmem, tile, tiisg, sgitg);
+ }
+ 
+ #define MUL_MV_MMA_GEN(tname, bq, nl, deq) \
+diff --git a/ggml/src/ggml-metal/kernels/unary.metal b/ggml/src/ggml-metal/kernels/unary.metal
+index c8a4416..868c874 100644
+--- a/ggml/src/ggml-metal/kernels/unary.metal
++++ b/ggml/src/ggml-metal/kernels/unary.metal
+@@ -234,6 +234,107 @@ template [[host_name("kernel_unary_bf16_bf16")]]   kernel kernel_unary_t kernel_
+ template [[host_name("kernel_unary_bf16_bf16_4")]] kernel kernel_unary_t kernel_unary_impl<bfloat4, bfloat4, float4>;
+ #endif
+ 
++constant short FC_ew_op0 [[function_constant(FC_EW_CHAIN + 0)]];
++constant short FC_ew_op1 [[function_constant(FC_EW_CHAIN + 1)]];
++constant short FC_ew_op2 [[function_constant(FC_EW_CHAIN + 2)]];
++constant short FC_ew_op3 [[function_constant(FC_EW_CHAIN + 3)]];
++
++// one step of an element-wise chain; the expressions are the ones of kernel_unary_impl and the binary kernels
++inline float ggml_metal_ew_step(short op, float x, float y, float scale, float bias) {
++    if (op == OP_UNARY_NUM_SCALE) {
++        return scale * x + bias;
++    }
++    if (op == OP_UNARY_NUM_SIGMOID) {
++        return 1 / (1 + exp(-x));
++    }
++    if (op == OP_UNARY_NUM_SILU) {
++        return x / (1 + exp(-x));
++    }
++    if (op == OP_UNARY_NUM_SOFTPLUS) {
++        return select(ggml_metal_log1p(precise::exp(x)), x, x > 20.0f);
++    }
++    if (op == OP_EW_ADD) {
++        return x + y;
++    }
++    if (op == OP_EW_MUL) {
++        return x * y;
++    }
++    return x;
++}
++
++#define EW_LOAD(buf, k) \
++    (*(device const float *) ((buf) \
++        + (args.nes[4*(k) + 3] == 1 ? 0 : i3)*args.nbs[4*(k) + 3] \
++        + (args.nes[4*(k) + 2] == 1 ? 0 : i2)*args.nbs[4*(k) + 2] \
++        + (args.nes[4*(k) + 1] == 1 ? 0 : i1)*args.nbs[4*(k) + 1] \
++        + (args.nes[4*(k) + 0] == 1 ? 0 : i0)*args.nbs[4*(k) + 0]))
++
++#define EW_BINARY(op) ((op) == OP_EW_ADD || (op) == OP_EW_MUL)
++
++// the value between two steps, hidden from the compiler: with fast math it would otherwise rewrite the steps as one
++// expression, and the chain would no longer round as its steps do when each is a kernel of its own
++#define EW_OPAQUE(x) as_type<float>(as_type<uint>(x) ^ args.zero)
++
++// a chain of element-wise steps (scale, sigmoid, silu, softplus, add, mul) as one kernel
++kernel void kernel_ew_chain_f32(
++        constant ggml_metal_kargs_ew_chain & args,
++        device const char * src0,
++        device const char * src1,
++        device const char * src2,
++        device const char * src3,
++        device const char * src4,
++        device       char * dst,
++        uint3   tgpig[[threadgroup_position_in_grid]],
++        ushort3 tpitg[[thread_position_in_threadgroup]],
++        ushort3   ntg[[threads_per_threadgroup]]) {
++    const int i3 = tgpig.z;
++    const int i2 = tgpig.y;
++    const int k0 = tgpig.x/args.ne[1];
++    const int i1 = tgpig.x - k0*args.ne[1];
++    const int i0 = k0*ntg.x + tpitg.x;
++
++    if (i0 >= args.ne[0]) {
++        return;
++    }
++
++    float x = EW_LOAD(src0, 0);
++
++    if (FC_ew_op0 != OP_EW_NONE) {
++        float y = 0.0f;
++        if (EW_BINARY(FC_ew_op0)) {
++            y = EW_LOAD(src1, 1);
++        }
++        x = EW_OPAQUE(ggml_metal_ew_step(FC_ew_op0, x, y, args.scale[0], args.bias[0]));
++    }
++    if (FC_ew_op1 != OP_EW_NONE) {
++        float y = 0.0f;
++        if (EW_BINARY(FC_ew_op1)) {
++            y = EW_LOAD(src2, 2);
++        }
++        x = EW_OPAQUE(ggml_metal_ew_step(FC_ew_op1, x, y, args.scale[1], args.bias[1]));
++    }
++    if (FC_ew_op2 != OP_EW_NONE) {
++        float y = 0.0f;
++        if (EW_BINARY(FC_ew_op2)) {
++            y = EW_LOAD(src3, 3);
++        }
++        x = EW_OPAQUE(ggml_metal_ew_step(FC_ew_op2, x, y, args.scale[2], args.bias[2]));
++    }
++    if (FC_ew_op3 != OP_EW_NONE) {
++        float y = 0.0f;
++        if (EW_BINARY(FC_ew_op3)) {
++            y = EW_LOAD(src4, 4);
++        }
++        x = EW_OPAQUE(ggml_metal_ew_step(FC_ew_op3, x, y, args.scale[3], args.bias[3]));
++    }
++
++    *(device float *) (dst + i3*args.nb[3] + i2*args.nb[2] + i1*args.nb[1] + i0*args.nb[0]) = x;
++}
++
++#undef EW_LOAD
++#undef EW_BINARY
++#undef EW_OPAQUE
++
+ kernel void kernel_silu_back_f32(
+         constant ggml_metal_kargs_silu_back & args,
+         device const float * dy,
+diff --git a/include/llama.h b/include/llama.h
+index 6049a9b..379b073 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -409,6 +409,8 @@ extern "C" {
+         size_t moe_cache_size;      // device cache in bytes for the experts kept in host memory, split among the devices like the layers, 0 = disabled [EXPERIMENTAL]
+         float  moe_cache_cpu_share; // share of the MoE cache misses computed on the CPU instead of uploaded, 0 = all uploaded [EXPERIMENTAL]
+         int32_t moe_cache_read_ahead;  // experts per token of the next cached layer predicted from this layer's input and filled ahead where the host writes the cache in place, 0 = none [EXPERIMENTAL]
++        int32_t moe_cache_wide_prefetch_mb; // device memory for reading the next layer's uncached experts while a large batch computes a layer, 0 = none [EXPERIMENTAL]
++        int32_t moe_cache_route;            // batches of at most this many tokens choose among the cached experts only, 0 = off [EXPERIMENTAL, changes the answers]
+         bool   moe_cache_lend;      // the MoE cache lives in the compute buffer past what small batches use, and large batches take it; where the host writes that memory in place [EXPERIMENTAL]
+ 
+         // Abort callback
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 1d00c5f..5e73471 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -386,6 +386,8 @@ llama_context::llama_context(
+     cparams.moe_cache_size      = params.moe_cache_size;
+     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
+     cparams.moe_cache_read_ahead  = params.moe_cache_read_ahead;
++    cparams.moe_cache_wide_prefetch_mb = params.moe_cache_wide_prefetch_mb;
++    cparams.moe_cache_route = params.moe_cache_route;
+     cparams.moe_cache_lend        = params.moe_cache_lend;
+ 
+     // resolved after flash attention, see resolve_fused_ops()
+@@ -629,6 +631,11 @@ llama_context::llama_context(
+             llama_moe_cache_options opts;
+             opts.read_ahead  = cparams.moe_cache_read_ahead;
+             opts.lend        = cparams.moe_cache_lend;
++            opts.wide_prefetch_mb = cparams.moe_cache_wide_prefetch_mb;
++            opts.route_tokens = cparams.moe_cache_route;
++            if (const char * v = getenv("LLAMA_MOE_ROUTE_ADMIT")) {
++                opts.route_admit = atoi(v);
++            }
+             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share, opts);
+         }
+ 
+@@ -1896,7 +1903,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+ 
+     // a lending cache gives its memory to a large batch and takes it back after
+     if (moe_cache) {
+-        moe_cache->begin_ubatch(ubatch.n_tokens);
++        uint32_t n_out = 0;
++        for (uint32_t i = 0; ubatch.output && i < ubatch.n_tokens; ++i) {
++            n_out += ubatch.output[i] != 0;
++        }
++        moe_cache->begin_ubatch(ubatch.n_tokens, n_out);
+     }
+ 
+     auto * res = get_gf_res_prev();
+@@ -1906,7 +1917,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
+     const auto gparams = graph_params(res, ubatch, mctx, gtype);
+ 
+-    if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams)) {
++    // the cache turned on its routing: graphs built before do not route
++    const bool route_rebuild = moe_cache && moe_cache->route_rebuild();
++
++    if (!graph_reuse_disable && !route_rebuild && gf_res_prev_active == res && res->can_reuse(gparams)) {
+         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
+ 
+         n_reused++;
+@@ -3193,6 +3207,9 @@ ggml_status llama_context::graph_compute(
+     }
+ 
+     copy_experts.reset();
++    if (moe_cache) {
++        moe_cache->new_graph();
++    }
+ 
+     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
+     if (status != GGML_STATUS_SUCCESS) {
+@@ -3327,16 +3344,21 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
+     }
+ 
+     if (fill) {
+-        if (st.fill.empty() && !st.fill_pad.empty()) {
+-            ggml_backend_synchronize(backend); // fill_experts synchronizes; with nothing to fill the padding still waits
++        const bool synced = lctx->moe_cache->fill_experts(backend, src, dst, st.fill);
++        if (!synced && !st.fill_pad.empty()) {
++            ggml_backend_synchronize(backend); // the host writes the padding: the device must be done with dst's bytes
+         }
+-        lctx->moe_cache->fill_experts(backend, src, dst, st.fill);
+         uint8_t * dst_host = (uint8_t *) lctx->moe_cache->host_ptr(dst);
++        // zero bytes, not the host weights' bytes: those are often a mapped file whose pages are not resident, and a
++        // page fault per range cost more than the experts' copies (only the absence of NaNs matters in the padding)
+         for (size_t off : st.fill_pad) {
+-            memcpy(dst_host + off, (const uint8_t *) base->data + off, std::min<size_t>(expert_size, 512));
++            memset(dst_host + off, 0, std::min<size_t>(expert_size, 512));
+         }
+         st.fill_pad.clear();
+     }
++    if (lctx->moe_cache) {
++        lctx->moe_cache->flush_copies();
++    }
+ 
+     st.t_host += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count();
+     return true;
+@@ -4546,6 +4568,8 @@ llama_context_params llama_context_default_params() {
+         /*.moe_cache_size              =*/ 0,
+         /*.moe_cache_cpu_share         =*/ 0.0f,
+         /*.moe_cache_read_ahead        =*/ 0,
++        /*.moe_cache_wide_prefetch_mb  =*/ 0,
++        /*.moe_cache_route             =*/ 0,
+         /*.moe_cache_lend              =*/ false,
+         /*.abort_callback              =*/ nullptr,
+         /*.abort_callback_data         =*/ nullptr,
+diff --git a/src/llama-cparams.h b/src/llama-cparams.h
+index 1545c2f..66db47b 100644
+--- a/src/llama-cparams.h
++++ b/src/llama-cparams.h
+@@ -58,6 +58,8 @@ struct llama_cparams {
+     size_t moe_cache_size;
+     float  moe_cache_cpu_share;
+     int32_t moe_cache_read_ahead;
++    int32_t moe_cache_wide_prefetch_mb;
++    int32_t moe_cache_route;
+     bool   moe_cache_lend;
+ 
+     std::vector<bool> embeddings_layer_inp; // [n_layer()] extract input embeddings for layer
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 0456a53..5e61538 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -2402,6 +2402,27 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+         cb(logits, "ffn_moe_logits_biased", il);
+     }
+ 
++    // cache-aware routing, in the logits (experimental, LLAMA_MOE_ROUTE_LOGITS): with a softmax router whose chosen
++    // weights are normalised, a bias of -inf on the logits of the experts that are not cached gives the same choice
++    // and the same weights as the bias on the probabilities below (p_i / sum over the chosen is unchanged), and
++    // leaves the router the plain softmax, top-k, normalise chain the backends compute as one fused kernel
++    ggml_tensor * route_wanted = nullptr;
++    ggml_tensor * route_logits_raw = nullptr;
++    bool route_in_logits = false;
++    {
++        static const bool want = getenv("LLAMA_MOE_ROUTE_LOGITS") != nullptr;
++        if (want && moe_cache != nullptr && selected_experts_in == nullptr && hparams.n_expert_groups <= 1 && arch != LLM_ARCH_GROVEMOE &&
++                arch != LLM_ARCH_LLAMA4 && !cparams.moe_random_routing && n_expert == hparams.n_expert &&
++                gating_op == LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX && norm_w && exp_probs_b == nullptr) {
++            if (ggml_tensor * bias = moe_cache->route_bias(il, n_tokens)) {
++                route_logits_raw = logits;
++                logits = ggml_add(ctx0, logits, bias);
++                cb(logits, "ffn_moe_logits_routed", il);
++                route_in_logits = true;
++            }
++        }
++    }
++
+     ggml_tensor * probs = nullptr;
+     switch (gating_op) {
+         case LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX:
+@@ -2469,6 +2490,16 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+         cb(selection_probs, "ffn_moe_probs_masked", il);
+     }
+ 
++    // cache-aware routing (see llama_moe_cache::route_bias): the router chooses among the cached experts only
++    if (!route_in_logits && moe_cache != nullptr && selected_experts_in == nullptr && hparams.n_expert_groups <= 1 && arch != LLM_ARCH_GROVEMOE &&
++            !cparams.moe_random_routing && n_expert == hparams.n_expert) {
++        if (ggml_tensor * bias = moe_cache->route_bias(il, n_tokens)) {
++            route_wanted = ggml_argsort_top_k(ctx0, selection_probs, n_expert_used); // [n_expert_used, n_tokens]
++            selection_probs = ggml_add(ctx0, selection_probs, bias);
++            cb(selection_probs, "ffn_moe_probs_routed", il);
++        }
++    }
++
+     // select experts
+     ggml_tensor * selected_experts = selected_experts_in;
+     if (selected_experts == nullptr) {
+@@ -2477,6 +2508,10 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+     }
+     cb(selected_experts, "ffn_moe_topk", il);
+ 
++    if (route_wanted != nullptr && !route_in_logits) {
++        moe_cache->route_record(*this, il, route_wanted, selected_experts);
++    }
++
+     if (arch == LLM_ARCH_GROVEMOE && n_expert != hparams.n_expert) {
+         // TODO: Use scalar div instead when/if implemented
+         ggml_tensor * f_sel = ggml_cast(ctx0, selected_experts, GGML_TYPE_F32);
+@@ -2527,6 +2562,12 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+     //call early so that topk-moe can be used
+     ggml_build_forward_expand(gf, weights);
+ 
++    // after the weights, so that the record's copies do not split the router's chain
++    if (route_in_logits && !moe_cache->route_record_logits(*this, il, route_logits_raw)) {
++        route_wanted = ggml_argsort_top_k(ctx0, route_logits_raw, n_expert_used); // [n_expert_used, n_tokens]
++        moe_cache->route_record(*this, il, route_wanted, selected_experts);
++    }
++
+     // benchmark only: the expert GEMMs use random ids, the router above is not changed
+     if (cparams.moe_random_routing && n_expert == hparams.n_expert && n_expert_used <= hparams.n_expert_used_max() && n_tokens <= ubatch.n_tokens) {
+         // fused top-k kernels write the router ids together with the weights, so keep the ids alive until here
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index 382d37c..743e96e 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -13,6 +13,7 @@
+ #include <condition_variable>
+ #include <mutex>
+ #include <thread>
++#include <atomic>
+ #include <cmath>
+ #include <cstdio>
+ #include <cstdlib>
+@@ -313,7 +314,9 @@ struct moe_cache_lru {
+     // give slots to the predicted experts of layer il that are not cached, at most max_fills, in the order given
+     // the experts the last plan() selected (of layer `keep`) are not evicted: that layer is about to read them
+     // an admitted expert gets no use: it enters the list of its class as of its last use, and is a hit if selected
+-    void admit(int32_t il, const int32_t * pred, size_t n_pred, int32_t keep, size_t max_fills, std::vector<fill> & fills) {
++    // batch: the slots already handed to the fills of the same batch by earlier calls, appended to (nullptr: none)
++    void admit(int32_t il, const int32_t * pred, size_t n_pred, int32_t keep, size_t max_fills, std::vector<fill> & fills,
++            std::vector<int32_t> * batch = nullptr) {
+         fills.clear();
+         int32_t * slots = slot_map[il];
+         for (size_t i = 0; i < n_pred && fills.size() < max_fills; ++i) {
+@@ -322,6 +325,16 @@ struct moe_cache_lru {
+                 continue;
+             }
+             const int32_t s = victim(keep);
++            // an admitted expert that was never used (or not for long) can be the next victim at once: it enters
++            // its list as of its last use. Refilling its slot in the same batch would hand the slot to two fills
++            // that the reader lanes run concurrently, and leave whichever lands last in it, so stop admitting
++            if (std::any_of(fills.begin(), fills.end(), [s](const fill & f) { return f.slot == s; }) ||
++                (batch != nullptr && std::find(batch->begin(), batch->end(), s) != batch->end())) {
++                break;
++            }
++            if (batch != nullptr) {
++                batch->push_back(s);
++            }
+             if (key_of[s] >= 0) {
+                 slot_map[key_layer(key_of[s])][key_expert(key_of[s])] = empty;
+             } else {
+@@ -484,6 +497,9 @@ struct llama_moe_cache::impl {
+         // backend exports as "ggml_backend_buffer_get_host_base", asked of the device's registry once (a capability,
+         // never decided from the device's name); nullptr where the backend exports none, and then misses are uploaded
+         void * (*host_base_fn)(ggml_backend_buffer_t) = nullptr;
++        // "ggml_backend_copy_ranges_async": many copies between two tensors of the device in one submission, nullptr
++        // where the backend exports none (each range is then its own ggml_backend_tensor_copy_async)
++        bool (*copy_ranges_fn)(ggml_backend_t, const ggml_tensor *, ggml_tensor *, size_t, const size_t *, const size_t *, const size_t *) = nullptr;
+ 
+         // lend: where the banks are bound while no compute buffer holds them, and if one does now
+         ggml_backend_buffer_ptr parking;
+@@ -631,6 +647,7 @@ struct llama_moe_cache::impl {
+     size_t warm(const uint32_t * keys, size_t n) {
+         size_t n_warm = 0;
+         std::vector<moe_cache_lru::fill> fs;
++        std::vector<std::vector<int32_t>> taken(groups.size()); // the slots of this batch, per group
+         fill_jobs.clear();
+         for (size_t i = 0; i < n; ++i) {
+             const int32_t il = (int32_t) (keys[i] >> 16);
+@@ -644,7 +661,7 @@ struct llama_moe_cache::impl {
+             if (e >= g.lru.n_expert || g.lru.n_filled >= g.lru.n_slots) {
+                 continue;
+             }
+-            g.lru.admit(ic, &e, 1, -1, 1, fs);
++            g.lru.admit(ic, &e, 1, -1, 1, fs, &taken[l.ig]);
+             if (fs.empty()) {
+                 continue;
+             }
+@@ -723,6 +740,7 @@ struct llama_moe_cache::impl {
+                 ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backends[i]));
+                 if (reg != nullptr) {
+                     d.host_base_fn = (void * (*)(ggml_backend_buffer_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_buffer_get_host_base");
++                    d.copy_ranges_fn = (decltype(d.copy_ranges_fn)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_copy_ranges_async");
+                 }
+             }
+         }
+@@ -798,6 +816,7 @@ struct llama_moe_cache::impl {
+             }
+         }
+         // read-ahead: the next cached layer's router on this layer's input names the experts to fill while this layer computes
++        wide_bytes = opts.wide_prefetch_mb > 0 ? (size_t) opts.wide_prefetch_mb*1024*1024/2 : 0;
+         if (opts.read_ahead > 0) {
+             max_prefetch = (size_t) opts.read_ahead;
+             n_pred = opts.read_ahead;
+@@ -1055,6 +1074,7 @@ struct llama_moe_cache::impl {
+                 }
+             }
+         }
++        init_route(opts, no_alloc);
+     }
+ 
+     // the device that caches layer il
+@@ -1101,6 +1121,9 @@ struct llama_moe_cache::impl {
+     }
+ 
+     ~impl() {
++        if (route_thr.joinable()) {
++            route_thr.join();
++        }
+         log_stats();
+         if (trace != nullptr) {
+             fclose(trace);
+@@ -1237,7 +1260,14 @@ struct llama_moe_cache::impl {
+         return it->lent;
+     }
+ 
+-    void begin_ubatch(int64_t n_tokens) {
++    void begin_ubatch(int64_t n_tokens, int64_t n_outputs) {
++        // cache-aware routing applies to generation only: a batch whose every token has an output (a generated token,
++        // the verification of drafts). A short re-read of the prompt (the tail of a cached prompt, one output) runs as
++        // the exact model does: a routed re-read changed the first token of an answer. LLAMA_MOE_ROUTE_PROMPT=1 routes
++        // those as well, as before (experimental switch)
++        static const bool route_prompt = getenv("LLAMA_MOE_ROUTE_PROMPT") != nullptr;
++        route_gen = route_prompt || n_outputs < 0 || n_outputs >= n_tokens;
++        route_begin(n_tokens);
+         if (!lend) {
+             return;
+         }
+@@ -1307,10 +1337,11 @@ struct llama_moe_cache::impl {
+         return host_ptr(dst) != nullptr;
+     }
+ 
+-    void fill_experts(ggml_backend_t backend, const ggml_tensor * w_in, ggml_tensor * dst, const std::vector<int32_t> & experts) {
+-        const ggml_tensor * w = base_of(w_in);
++    // reads experts of w from the file into dst, in place, after the device is done with what it queued before;
++    // returns whether it waited for the device
++    bool fill_direct(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, const std::vector<int32_t> & experts) {
+         if (experts.empty()) {
+-            return;
++            return false;
+         }
+         // the host writes dst: nothing queued may still read the bytes it held for an earlier graph
+         const auto t0 = std::chrono::steady_clock::now();
+@@ -1328,6 +1359,516 @@ struct llama_moe_cache::impl {
+         t_fill      += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
+         stats_copy.misses += experts.size();
+         stats_copy.bytes  += experts.size()*expert_size;
++        return true;
++    }
++
++    // wide prefetch: while a large batch computes a layer, the fill lanes read the next layer's experts that are not in
++    // the cache into a staging buffer of the device, and that layer's misses are then copied from there by the device
++    // instead of read by the host while the device waits. Large batches only read the cache, so what is not cached
++    // when the read starts is still not cached when the layer runs. Two stages: one is read while the other is copied
++    struct stage {
++        int32_t  il  = -1;  // the layer staged
++        uint64_t gen = 0;   // the graph it was staged for
++        bool ready   = false;
++        std::vector<size_t> off; // [ip*n_expert + e]: offset of the expert in the stage, SIZE_MAX if not staged
++        ggml_tensor * t = nullptr;
++        uint8_t * host = nullptr;
++    };
++    size_t   wide_bytes = 0; // per stage, 0 = off
++    uint64_t graph_gen  = 1;
++    stage    stages[2];
++    ggml_context_ptr        ctx_stage;
++    ggml_backend_buffer_ptr buf_stage;
++    int32_t  stage_dev = -1;
++    struct { size_t staged = 0, rest = 0, prefetched = 0, layers = 0; double t_wait = 0.0; } stats_wide;
++    std::vector<size_t> wide_src, wide_dst, wide_size;
++    std::vector<int32_t> wide_rest;
++
++    void new_graph() {
++        graph_gen++;
++    }
++
++    // cache-aware routing (see llama_moe_cache_options::route_tokens). Per layer, in device memory the host writes in
++    // place: the slot map and the router bias the graphs read, and the experts the last routed graph wanted and chose.
++    // The host rewrites them between graphs only (begin_ubatch), while no graph runs. An expert being read in the
++    // background stays out of the bias until its read is done; its slot was taken from an expert the bias already left
++    // out, so no graph reads a slot while it is written.
++    struct route_layer {
++        ggml_tensor * map = nullptr, * bias = nullptr, * wanted = nullptr, * chosen = nullptr;
++        int32_t * map_h = nullptr; float * bias_h = nullptr; int32_t * wanted_h = nullptr, * chosen_h = nullptr;
++        bool armed = false; // build_moe_ffn biased the router of this layer in the graph being built
++        ggml_tensor * logits = nullptr; float * logits_h = nullptr; // host record: the last routed graph's router logits
++        bool rec_logits = false; // the last routed graph recorded its logits, not its choices
++        bool rec_check  = false; // debugging (LLAMA_MOE_ROUTE_HOSTREC=2): it recorded both, compare them
++    };
++    int32_t route_max = 0, route_admit_max = 0, route_dev = -1, n_expert_route = 0;
++    bool    route_active  = false; // every group is full: routed graphs are built
++    bool    route_changed = false;
++    int64_t route_last    = 0;     // tokens of the last ubatch, if it was routed (its records not read yet)
++    bool    route_prev    = false; // the last ubatch was routed
++    std::vector<route_layer> rl;
++    ggml_context_ptr        ctx_route;
++    ggml_backend_buffer_ptr buf_route;
++    std::thread       route_thr;
++    std::atomic<bool> route_done{true};
++    std::vector<llama_moe_cache_fill> route_jobs;
++    std::vector<std::pair<int32_t, int32_t>> route_pending; // (layer, expert) being read
++    std::vector<uint8_t> route_pend_mask;                   // [il*n_expert + e]
++    std::vector<std::vector<int32_t>> route_cand;           // per layer: wanted, not cached, best first
++    std::vector<std::pair<float, int32_t>> route_rank;      // host record: scratch for ranking a token's logits
++    static constexpr uint32_t route_unwritten = 0x7fc0dead; // host record: a NaN no router computes, in a row's first logit
++    struct { size_t graphs = 0, selected = 0, substituted = 0, admitted = 0, busy = 0, forced = 0, unwritten = 0, prompt = 0; double t_host = 0.0; } stats_route;
++    bool route_gen = true; // the current ubatch is generation, which may be routed
++
++    void init_route(const llama_moe_cache_options & opts, bool no_alloc) {
++        if (opts.route_tokens <= 0 || no_alloc || groups.empty()) {
++            return;
++        }
++        auto off = [&](const char * why) { LLAMA_LOG_WARN("llama_moe_cache: cache-aware routing off: %s\n", why); };
++        if (lend || n_zero > 0 || !twins.empty()) {
++            return off("needs no lending, no misses on the CPU and no shared experts");
++        }
++        route_dev = groups[0].id;
++        for (const group & g : groups) {
++            if (g.id != route_dev || !direct(g)) {
++                return off("needs one device the host writes in place");
++            }
++        }
++        n_expert_route = groups[0].lru.n_expert;
++        const int64_t n_rec = (int64_t) n_expert_used*opts.route_tokens;
++        ggml_init_params params = { 5*layers.size()*ggml_tensor_overhead(), nullptr, true };
++        ctx_route.reset(ggml_init(params));
++        rl.assign(layers.size(), {});
++        for (size_t il = 0; il < layers.size(); ++il) {
++            if (layers[il].ig < 0 || shared[il]) {
++                continue;
++            }
++            route_layer & r = rl[il];
++            r.map    = ggml_new_tensor_2d(ctx_route.get(), GGML_TYPE_I32, 1, n_expert_route);
++            r.bias   = ggml_new_tensor_1d(ctx_route.get(), GGML_TYPE_F32, n_expert_route);
++            r.wanted = ggml_new_tensor_1d(ctx_route.get(), GGML_TYPE_I32, n_rec);
++            r.chosen = ggml_new_tensor_1d(ctx_route.get(), GGML_TYPE_I32, n_rec);
++            r.logits = ggml_new_tensor_1d(ctx_route.get(), GGML_TYPE_F32, (int64_t) n_expert_route*opts.route_tokens);
++            ggml_format_name(r.map,  "moe_route.map-%d",  (int) il);
++            ggml_format_name(r.bias, "moe_route.bias-%d", (int) il);
++        }
++        buf_route.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_route.get(), devices[route_dev].buft));
++        if (!buf_route) {
++            rl.clear();
++            return off("no device memory for its maps");
++        }
++        for (route_layer & r : rl) {
++            if (r.map == nullptr) {
++                continue;
++            }
++            r.map_h    = (int32_t *) host_ptr(r.map);
++            r.bias_h   = (float   *) host_ptr(r.bias);
++            r.wanted_h = (int32_t *) host_ptr(r.wanted);
++            r.chosen_h = (int32_t *) host_ptr(r.chosen);
++            r.logits_h = (float   *) host_ptr(r.logits);
++            if (!r.map_h || !r.bias_h || !r.wanted_h || !r.chosen_h || !r.logits_h) {
++                rl.clear();
++                buf_route.reset();
++                return off("its maps have no host address");
++            }
++            for (int64_t t = 0; t < opts.route_tokens; ++t) {
++                memcpy(r.logits_h + t*n_expert_route, &route_unwritten, sizeof(route_unwritten));
++            }
++        }
++        route_max       = opts.route_tokens;
++        route_admit_max = std::max(0, opts.route_admit);
++        route_pend_mask.assign(layers.size()*n_expert_route, 0);
++        route_cand.assign(layers.size(), {});
++        LLAMA_LOG_INFO("llama_moe_cache: cache-aware routing for batches of up to %d tokens, %d reads per batch, once the cache is full\n",
++            route_max, route_admit_max);
++    }
++
++    bool route_ok(int32_t il, int64_t n_tokens) const {
++        return route_active && route_gen && n_tokens >= 1 && n_tokens <= route_max && il >= 0 && il < (int32_t) rl.size() && rl[il].map != nullptr;
++    }
++
++    // the maps the graphs read, from the LRU: an expert is choosable if cached and not being read
++    void route_mirror() {
++        for (size_t il = 0; il < rl.size(); ++il) {
++            route_layer & r = rl[il];
++            if (r.map == nullptr) {
++                continue;
++            }
++            const group & g = groups[layers[il].ig];
++            const int32_t * slots = g.lru.slot_map[il];
++            const uint8_t * pend = route_pend_mask.data() + il*n_expert_route;
++            for (int32_t e = 0; e < n_expert_route; ++e) {
++                const bool ok = slots[e] < g.n_slots && !pend[e];
++                r.map_h[e]  = ok ? slots[e] : g.n_slots;
++                r.bias_h[e] = ok ? 0.0f : -1e30f;
++            }
++        }
++    }
++
++    // the reads started for the last routed graphs are done: their experts become choosable
++    void route_join() {
++        if (route_thr.joinable()) {
++            route_thr.join();
++        }
++        for (const auto & p : route_pending) {
++            route_pend_mask[p.first*n_expert_route + p.second] = 0;
++        }
++        route_pending.clear();
++    }
++
++    void route_begin(int64_t n_tokens) {
++        if (route_max == 0) {
++            return;
++        }
++        const auto t0 = std::chrono::steady_clock::now();
++        // 1. what the last routed graph chose (LRU use) and wanted (candidates to read)
++        if (route_last > 0) {
++            ggml_backend_synchronize(devices[route_dev].backend);
++            stats_route.graphs++;
++            const int64_t nt = route_last;
++            for (size_t il = 0; il < rl.size(); ++il) {
++                const route_layer & r = rl[il];
++                if (r.map == nullptr) {
++                    continue;
++                }
++                group & g = groups[layers[il].ig];
++                if (r.rec_check) {
++                    static size_t n_tok = 0, bad_w = 0, bad_c = 0, bad_w_order = 0, n_print = 0, bad_l39 = 0, zero_rec = 0;
++                    std::vector<std::pair<float, int32_t>> rk((size_t) n_expert_route);
++                    for (int64_t t = 0; t < nt; ++t) {
++                        const float * lg = r.logits_h + t*n_expert_route;
++                        for (int pass = 0; pass < 2; ++pass) {
++                            for (int32_t e = 0; e < n_expert_route; ++e) {
++                                rk[e] = { pass == 0 ? lg[e] : lg[e] + r.bias_h[e], e };
++                            }
++                            std::partial_sort(rk.begin(), rk.begin() + n_expert_used, rk.end(),
++                                [](const std::pair<float, int32_t> & a, const std::pair<float, int32_t> & b) {
++                                    return a.first > b.first || (a.first == b.first && a.second < b.second);
++                                });
++                            const int32_t * gpu = (pass == 0 ? r.wanted_h : r.chosen_h) + t*n_expert_used;
++                            bool same_set = true, same_order = true;
++                            for (int32_t k = 0; k < n_expert_used; ++k) {
++                                same_order = same_order && gpu[k] == rk[k].second;
++                                same_set   = same_set && std::find(gpu, gpu + n_expert_used, rk[k].second) != gpu + n_expert_used;
++                            }
++                            if (pass == 0) { bad_w += !same_set; bad_w_order += !same_order; } else { bad_c += !same_set; }
++                            if (!same_set && pass == 0) { bad_l39 += il == 39; zero_rec += gpu[0] == 0 && gpu[1] == 0; }
++                            if (!same_set && !(gpu[0] == 0 && gpu[1] == 0) && n_print < 6) {
++                                n_print++;
++                                fprintf(stderr, "route-check: layer %d %s differs: gpu", (int) il, pass == 0 ? "wanted" : "chosen");
++                                for (int32_t k = 0; k < n_expert_used; ++k) fprintf(stderr, " %d(%.4f)", gpu[k], pass == 0 ? lg[gpu[k]] : lg[gpu[k]] + r.bias_h[gpu[k]]);
++                                fprintf(stderr, " | host");
++                                for (int32_t k = 0; k < n_expert_used + 1; ++k) fprintf(stderr, " %d(%.4f)", rk[k].second, rk[k].first);
++                                fprintf(stderr, "\n");
++                            }
++                        }
++                        n_tok++;
++                    }
++                    if (il == 38 && stats_route.graphs % 200 == 0) {
++                        fprintf(stderr, "route-check: graphs %zu, %zu layer-tokens: wanted set differs %zu (order %zu; in layer 39: %zu; gpu record all zero: %zu), chosen set differs %zu\n",
++                                (size_t) stats_route.graphs, n_tok, bad_w, bad_w_order, bad_l39, zero_rec, bad_c);
++                    }
++                }
++                if (r.rec_logits) {
++                    // a graph that computes no row of this layer (the last layer of a batch that asks for no output)
++                    // leaves the record as it was: the mark put there after the last read is still in it. Nothing was
++                    // routed, so there is nothing to account for
++                    bool written = true;
++                    for (int64_t t = 0; t < nt; ++t) {
++                        uint32_t bits;
++                        memcpy(&bits, r.logits_h + t*n_expert_route, sizeof(bits));
++                        written = written && bits != route_unwritten;
++                    }
++                    if (!written) {
++                        stats_route.unwritten++;
++                        continue;
++                    }
++                    // the graph recorded its logits: rank them here as it did, without the bias (wanted) and with it
++                    // (chosen). The bias is still the one that graph read: it is rewritten further down
++                    route_rank.resize((size_t) n_expert_route);
++                    for (int64_t t = 0; t < nt; ++t) {
++                        const float * lg = r.logits_h + t*n_expert_route;
++                        for (int pass = 0; pass < 2; ++pass) {
++                            for (int32_t e = 0; e < n_expert_route; ++e) {
++                                route_rank[e] = { pass == 0 ? lg[e] : lg[e] + r.bias_h[e], e };
++                            }
++                            std::partial_sort(route_rank.begin(), route_rank.begin() + n_expert_used, route_rank.end(),
++                                [](const std::pair<float, int32_t> & a, const std::pair<float, int32_t> & b) {
++                                    return a.first > b.first || (a.first == b.first && a.second < b.second);
++                                });
++                            int32_t * dst = (pass == 0 ? r.wanted_h : r.chosen_h) + t*n_expert_used;
++                            for (int32_t k = 0; k < n_expert_used; ++k) {
++                                dst[k] = route_rank[k].second;
++                            }
++                        }
++                        memcpy(r.logits_h + t*n_expert_route, &route_unwritten, sizeof(route_unwritten));
++                    }
++                }
++                const int32_t * chosen = r.chosen_h;
++                const int32_t * wanted = r.wanted_h;
++                const size_t n = (size_t) nt*n_expert_used;
++                size_t n_hit = 0;
++                const bool ok = g.lru.plan((int32_t) il, chosen, n, nt, n_expert_used, 0, [](size_t) { return (size_t) 0; }, fills, cpu, n_hit);
++                GGML_ASSERT(ok);
++                if (!fills.empty()) {
++                    // fewer cached experts than the router chooses: the graph read empty slots for some; read them now
++                    fill_jobs.clear();
++                    push_fills(g, layers[il].experts, fills);
++                    fill(fill_jobs.data(), fill_jobs.size(), false);
++                    fill_jobs.clear();
++                    stats_route.forced += fills.size();
++                }
++                auto & cand = route_cand[il];
++                cand.clear();
++                const int32_t * slots = g.lru.slot_map[il];
++                for (int64_t t = 0; t < nt; ++t) {
++                    const int32_t * w = wanted + t*n_expert_used;
++                    const int32_t * c = chosen + t*n_expert_used;
++                    for (int32_t k = 0; k < n_expert_used; ++k) {
++                        stats_route.selected++;
++                        if (std::find(c, c + n_expert_used, w[k]) == c + n_expert_used) {
++                            stats_route.substituted++;
++                        }
++                        const int32_t e = w[k];
++                        if (e >= 0 && e < n_expert_route && slots[e] >= g.n_slots && !route_pend_mask[il*n_expert_route + e] &&
++                                std::find(cand.begin(), cand.end(), e) == cand.end()) {
++                            cand.push_back(e);
++                        }
++                    }
++                }
++            }
++        }
++        route_last = 0;
++
++        // 2. turn on once every group is full: a routed graph only chooses cached experts
++        if (!route_active) {
++            bool full = true;
++            for (const group & g : groups) {
++                full = full && g.lru.n_filled >= g.lru.n_slots;
++            }
++            if (full) {
++                route_active  = true;
++                route_changed = true;
++                LLAMA_LOG_INFO("llama_moe_cache: the cache is full, cache-aware routing on\n");
++            }
++        }
++
++        const bool routed = route_active && route_gen && n_tokens >= 1 && n_tokens <= route_max;
++        stats_route.prompt += route_active && !route_gen && n_tokens >= 1 && n_tokens <= route_max;
++        if (!routed) {
++            // the slots are planned by the copy callback again: no read of ours may still be writing one
++            route_join();
++            for (auto & c : route_cand) {
++                c.clear();
++            }
++            route_prev = false;
++            stats_route.t_host += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
++            return;
++        }
++        // reads queued by an earlier graph that was not routed (the read-ahead) write slots the LRU already gave away
++        if (!route_prev) {
++            fill(nullptr, 0, false);
++        }
++
++        // 3. the reads started before are done: their experts become choosable; else this graph goes without them
++        if (route_done.load()) {
++            route_join();
++            // 4. read the wanted experts, best rank first across the layers, up to the budget
++            fill_jobs.clear();
++            size_t n_adm = 0;
++            std::vector<moe_cache_lru::fill> fs;
++            std::vector<std::vector<int32_t>> taken(groups.size()); // the slots of this batch, per group
++            for (int32_t k = 0; n_adm < (size_t) route_admit_max; ++k) {
++                bool any = false;
++                for (size_t il = 0; il < rl.size() && n_adm < (size_t) route_admit_max; ++il) {
++                    auto & cand = route_cand[il];
++                    if ((size_t) k >= cand.size()) {
++                        continue;
++                    }
++                    any = true;
++                    group & g = groups[layers[il].ig];
++                    const int32_t e = cand[k];
++                    g.lru.admit((int32_t) il, &e, 1, -1, 1, fs, &taken[layers[il].ig]);
++                    if (fs.empty()) {
++                        continue;
++                    }
++                    push_fills(g, layers[il].experts, fs);
++                    route_pending.push_back({ (int32_t) il, e });
++                    route_pend_mask[il*n_expert_route + e] = 1;
++                    n_adm++;
++                }
++                if (!any) {
++                    break;
++                }
++            }
++            stats_route.admitted += n_adm;
++            if (!fill_jobs.empty()) {
++                route_jobs.swap(fill_jobs);
++                fill_jobs.clear();
++                route_done = false;
++                route_thr = std::thread([this] {
++                    fill(route_jobs.data(), route_jobs.size(), false);
++                    route_done = true;
++                });
++            }
++        } else {
++            stats_route.busy++;
++        }
++        for (auto & c : route_cand) {
++            c.clear();
++        }
++        // 5. the maps of this graph: victims and experts being read are left out
++        route_mirror();
++        route_last = n_tokens;
++        route_prev = true;
++        stats_route.t_host += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
++    }
++
++    bool wide_ok(const binding & b) const {
++        if (wide_bytes == 0 || lend || !twins.empty() || layers[b.il].ig < 0) {
++            return false;
++        }
++        const device & d = devices[groups[layers[b.il].ig].id];
++        return d.direct && d.copy_ranges_fn != nullptr && (stage_dev < 0 || stage_dev == groups[layers[b.il].ig].id);
++    }
++
++    bool alloc_stages(int32_t id) {
++        if (buf_stage) {
++            return true;
++        }
++        const device & d = devices[id];
++        ggml_init_params params = { 2*ggml_tensor_overhead(), nullptr, true };
++        ctx_stage.reset(ggml_init(params));
++        for (stage & st : stages) {
++            st.t = ggml_new_tensor_1d(ctx_stage.get(), GGML_TYPE_I8, (int64_t) wide_bytes);
++        }
++        buf_stage.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_stage.get(), d.buft));
++        if (!buf_stage) {
++            LLAMA_LOG_WARN("llama_moe_cache: no memory for the wide prefetch stages (2 x %.0f MiB), prefetch off\n", wide_bytes/1024.0/1024.0);
++            wide_bytes = 0;
++            return false;
++        }
++        for (stage & st : stages) {
++            st.host = (uint8_t *) host_ptr(st.t);
++            if (st.host == nullptr) {
++                wide_bytes = 0;
++                return false;
++            }
++        }
++        stage_dev = id;
++        LLAMA_LOG_INFO("llama_moe_cache: wide prefetch: 2 stages of %.0f MiB\n", wide_bytes/1024.0/1024.0);
++        return true;
++    }
++
++    // starts reading the experts of layer il not in the cache into stage st, in the background
++    void prefetch_wide(int32_t il, stage & st) {
++        const layer & l = layers[il];
++        const group & g = groups[l.ig];
++        const int32_t n_expert = g.lru.n_expert;
++        const int32_t * slots = g.lru.slot_map[il];
++        size_t per_expert = 0;
++        for (const ggml_tensor * w : l.experts) {
++            per_expert += w->nb[2];
++        }
++        const size_t k_max = per_expert > 0 ? wide_bytes / per_expert : 0;
++        st.il = il; st.gen = graph_gen; st.ready = false;
++        st.off.assign((size_t) n_expert*l.experts.size(), SIZE_MAX);
++        std::vector<int32_t> es;
++        for (int32_t e = 0; e < n_expert && es.size() < k_max; ++e) {
++            if (slots != nullptr && slots[e] < g.n_slots) {
++                continue;
++            }
++            es.push_back(e);
++        }
++        fill_jobs.clear();
++        size_t region = 0;
++        for (size_t ip = 0; ip < l.experts.size(); ++ip) {
++            const size_t es_size = l.experts[ip]->nb[2];
++            for (size_t k = 0; k < es.size(); ++k) {
++                const size_t off = region + k*es_size;
++                st.off[ip*n_expert + es[k]] = off;
++                fill_jobs.push_back({ l.experts[ip], es[k], st.host + off });
++            }
++            region += k_max*es_size;
++        }
++        stats_wide.prefetched += es.size();
++        fill(fill_jobs.data(), fill_jobs.size(), true);
++        fill_jobs.clear();
++    }
++
++    int32_t next_wide(int32_t il) const {
++        for (int32_t n = il + 1; n < (int32_t) layers.size(); ++n) {
++            if (layers[n].ig >= 0) {
++                return layers[n].ig == layers[il].ig ? n : -1;
++            }
++        }
++        return -1;
++    }
++
++    // returns whether the host waited for the device (and so may write dst)
++    bool fill_experts(ggml_backend_t backend, const ggml_tensor * w_in, ggml_tensor * dst, const std::vector<int32_t> & experts) {
++        const ggml_tensor * w = base_of(w_in);
++        const auto it = bindings.find(w);
++        if (it == bindings.end() || !wide_ok(it->second)) {
++            return fill_direct(backend, w, dst, experts);
++        }
++        const binding & b = it->second;
++        const int32_t il = b.il;
++        const int32_t n_expert = groups[layers[il].ig].lru.n_expert;
++        if (!alloc_stages(groups[layers[il].ig].id)) {
++            return fill_direct(backend, w, dst, experts);
++        }
++        stage * cur = nullptr;
++        for (stage & st : stages) {
++            if (st.il == il && st.gen == graph_gen) {
++                cur = &st;
++            }
++        }
++        if (cur != nullptr && !cur->ready) {
++            const auto t0 = std::chrono::steady_clock::now();
++            fill(nullptr, 0, false); // the reads of this layer, started while the layer before computed
++            stats_wide.t_wait += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
++            cur->ready = true;
++            stats_wide.layers++;
++        }
++        const size_t expert_size = w->nb[2];
++        wide_src.clear(); wide_dst.clear(); wide_size.clear(); wide_rest.clear();
++        for (int32_t e : experts) {
++            const size_t off = cur != nullptr ? cur->off[(size_t) b.ip*n_expert + e] : SIZE_MAX;
++            if (off == SIZE_MAX) {
++                wide_rest.push_back(e);
++                continue;
++            }
++            if (!wide_size.empty() && wide_src.back() + wide_size.back() == off && wide_dst.back() + wide_size.back() == (size_t) e*expert_size) {
++                wide_size.back() += expert_size;
++            } else {
++                wide_src.push_back(off);
++                wide_dst.push_back((size_t) e*expert_size);
++                wide_size.push_back(expert_size);
++            }
++        }
++        stats_wide.staged += experts.size() - wide_rest.size();
++        stats_wide.rest   += wide_rest.size();
++        const bool synced = fill_direct(backend, w, dst, wide_rest);
++        if (!wide_size.empty()) {
++            const bool ok = devices[stage_dev].copy_ranges_fn(backend, cur->t, dst, wide_size.size(), wide_src.data(), wide_dst.data(), wide_size.data());
++            GGML_ASSERT(ok && "the backend refused the copies from the wide prefetch stage");
++            stats_copy.misses += experts.size() - wide_rest.size();
++        }
++        // the first weight of the layer starts the next layer's reads: the device is past the copies of the layer
++        // before (its experts were selected, and read back, after them), so the other stage is free
++        const int32_t next = next_wide(il);
++        if (next >= 0) {
++            bool started = false;
++            for (const stage & st : stages) {
++                started |= st.il == next && st.gen == graph_gen;
++            }
++            if (!started) {
++                stage & other = (cur == &stages[0]) ? stages[1] : stages[0];
++                prefetch_wide(next, other);
++            }
++        }
++        return synced;
+     }
+ 
+     int64_t copy_experts(ggml_backend_t backend, const ggml_tensor * w_in, ggml_tensor * dst, int64_t e, int64_t last) {
+@@ -1353,6 +1894,20 @@ struct llama_moe_cache::impl {
+         }
+ 
+         ggml_tensor * bank = g.banks[b.ip];
++        const device & d = devices[g.id];
++        if (d.copy_ranges_fn != nullptr) {
++            // queued, and submitted together by flush_copies
++            if (pend.bank != bank || pend.dst != dst || pend.backend != backend) {
++                flush_copies();
++                pend.bank = bank; pend.dst = dst; pend.backend = backend; pend.fn = d.copy_ranges_fn;
++            }
++            pend.src_offs.push_back((size_t) slots[e]*bank->nb[2]);
++            pend.dst_offs.push_back((size_t) e*dst->nb[2]);
++            pend.sizes.push_back((size_t) n*bank->nb[2]);
++            stats_copy.hits  += n;
++            stats_copy.bytes += (size_t) n*bank->nb[2];
++            return n;
++        }
+         ggml_reset(ctx_views.get());
+         ggml_tensor * src_view = ggml_view_3d(ctx_views.get(), bank, bank->ne[0], bank->ne[1], n, bank->nb[1], bank->nb[2], slots[e]*bank->nb[2]);
+         ggml_tensor * dst_view = ggml_view_3d(ctx_views.get(), dst,  dst->ne[0],  dst->ne[1],  n, dst->nb[1],  dst->nb[2],  e*dst->nb[2]);
+@@ -1366,6 +1921,24 @@ struct llama_moe_cache::impl {
+         return n;
+     }
+ 
++    // the copies from the banks copy_experts queued, not yet submitted
++    struct pending_copies {
++        ggml_backend_t backend = nullptr;
++        const ggml_tensor * bank = nullptr;
++        ggml_tensor * dst = nullptr;
++        bool (*fn)(ggml_backend_t, const ggml_tensor *, ggml_tensor *, size_t, const size_t *, const size_t *, const size_t *) = nullptr;
++        std::vector<size_t> src_offs, dst_offs, sizes;
++    } pend;
++
++    void flush_copies() {
++        if (!pend.sizes.empty()) {
++            const bool ok = pend.fn(pend.backend, pend.bank, pend.dst, pend.sizes.size(), pend.src_offs.data(), pend.dst_offs.data(), pend.sizes.data());
++            GGML_ASSERT(ok && "the backend refused the copies from the MoE cache");
++        }
++        pend.src_offs.clear(); pend.dst_offs.clear(); pend.sizes.clear();
++        pend.bank = nullptr; pend.dst = nullptr; pend.backend = nullptr;
++    }
++
+     bool copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph) {
+         const auto it = layer_of.find(src);
+         if (it == layer_of.end()) {
+@@ -1590,6 +2163,15 @@ struct llama_moe_cache::impl {
+             LLAMA_LOG_INFO("llama_moe_cache: large batches: %zu experts filled in place in %.1f ms (%.1f ms waiting for the device first)\n",
+                 stats_copy.misses, t_fill, t_fill_sync);
+         }
++        if (stats_route.graphs > 0) {
++            LLAMA_LOG_INFO("llama_moe_cache: cache-aware routing: %zu graphs, %zu of %zu choices substituted (%.2f%%), %zu experts read, %zu graphs with reads still running, %zu forced, %zu short prompt batches not routed, %.1f ms on the host\n",
++                stats_route.graphs, stats_route.substituted, stats_route.selected, 100.0*stats_route.substituted/std::max<size_t>(1, stats_route.selected),
++                stats_route.admitted, stats_route.busy, stats_route.forced, stats_route.prompt, stats_route.t_host);
++        }
++        if (stats_wide.prefetched > 0) {
++            LLAMA_LOG_INFO("llama_moe_cache: wide prefetch: %zu experts read ahead over %zu layers, %zu misses copied from the stage, %zu read in place, %.1f ms waiting for the reads\n",
++                stats_wide.prefetched, stats_wide.layers, stats_wide.staged, stats_wide.rest, stats_wide.t_wait);
++        }
+         if (stats_copy.hits > 0) {
+             LLAMA_LOG_INFO("llama_moe_cache: large batches: %zu experts copied from the cache, %.2f MiB\n", stats_copy.hits, stats_copy.bytes/1024.0/1024.0);
+         }
+@@ -1626,8 +2208,8 @@ bool llama_moe_cache::bind(ggml_backend_t backend, ggml_backend_buffer_t buf, si
+     return pimpl->bind(backend, buf, offset);
+ }
+ 
+-void llama_moe_cache::begin_ubatch(int64_t n_tokens) {
+-    pimpl->begin_ubatch(n_tokens);
++void llama_moe_cache::begin_ubatch(int64_t n_tokens, int64_t n_outputs) {
++    pimpl->begin_ubatch(n_tokens, n_outputs);
+ }
+ 
+ llama_moe_cache::~llama_moe_cache() = default;
+@@ -1665,6 +2247,30 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
+     const int32_t il = pimpl->canon(layer.il);
+     ggml_context * ctx0 = g.ctx0;
+ 
++    // a routed layer (see route_bias): the slots of its choice, all cached, from the map in device memory; no split
++    if (layer.il >= 0 && layer.il < (int32_t) pimpl->rl.size() && pimpl->rl[layer.il].armed) {
++        auto & r = pimpl->rl[layer.il];
++        r.armed = false;
++        ggml_tensor * ids = selected_experts;
++        if (!ggml_is_contiguous(ids)) {
++            ids = ggml_cont(ctx0, ids);
++        }
++        ids = ggml_reshape_1d(ctx0, ids, ggml_nelements(ids));
++        ggml_tensor * slots = ggml_get_rows(ctx0, r.map, ids);
++        ggml_backend_sched_set_tensor_backend(g.sched, slots, pimpl->backend(il));
++        g.cb(slots, "ffn_moe_slots_routed", layer.il);
++        ggml_build_forward_expand(g.gf, slots);
++        for (ggml_tensor * w : { layer.up_exps, layer.gate_exps, layer.down_exps, layer.gate_up_exps }) {
++            if (w != nullptr) {
++                ggml_build_forward_expand(g.gf, pimpl->get_experts(w));
++            }
++        }
++        if (layer.il < (int32_t) pimpl->layers.size()) {
++            pimpl->layers[layer.il].pred = nullptr;
++        }
++        return { layer.il, ggml_reshape_2d(ctx0, slots, selected_experts->ne[0], selected_experts->ne[1]), nullptr };
++    }
++
+     // the experts of the next cached layer of the graph, predicted with its router on this layer's expert input
+     if (layer.il >= 0 && layer.il < (int32_t) pimpl->layers.size()) {
+         auto & l = pimpl->layers[layer.il]; // the prediction is this layer of the graph's, not the layer whose slots it reads
+@@ -1785,8 +2391,60 @@ void * llama_moe_cache::host_ptr(const ggml_tensor * t) const {
+     return pimpl->host_ptr(t);
+ }
+ 
+-void llama_moe_cache::fill_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, const std::vector<int32_t> & experts) {
+-    pimpl->fill_experts(backend, w, dst, experts);
++bool llama_moe_cache::fill_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, const std::vector<int32_t> & experts) {
++    return pimpl->fill_experts(backend, w, dst, experts);
++}
++
++void llama_moe_cache::flush_copies() {
++    pimpl->flush_copies();
++}
++
++void llama_moe_cache::new_graph() {
++    pimpl->new_graph();
++}
++
++ggml_tensor * llama_moe_cache::route_bias(int32_t il, int64_t n_tokens) const {
++    if (!pimpl->route_ok(il, n_tokens)) {
++        return nullptr;
++    }
++    pimpl->rl[il].armed = true;
++    return pimpl->rl[il].bias;
++}
++
++bool llama_moe_cache::route_record_logits(const llm_graph_context & g, int32_t il, ggml_tensor * logits) const {
++    static const int mode = getenv("LLAMA_MOE_ROUTE_HOSTREC") ? atoi(getenv("LLAMA_MOE_ROUTE_HOSTREC")) : 0;
++    const bool want = mode > 0;
++    auto & r = pimpl->rl[il];
++    r.rec_check = false;
++    if (!want || logits->type != GGML_TYPE_F32 || !ggml_is_contiguous(logits) || ggml_nelements(logits) > ggml_nelements(r.logits)) {
++        return false;
++    }
++    ggml_tensor * t = ggml_reshape_1d(g.ctx0, logits, ggml_nelements(logits));
++    ggml_tensor * cpy = ggml_cpy(g.ctx0, t, ggml_view_1d(g.ctx0, r.logits, ggml_nelements(t), 0));
++    ggml_build_forward_expand(g.gf, cpy);
++    if (mode == 2) {
++        r.rec_check = true; // the caller records the choices too, and route_begin compares
++        return false;
++    }
++    r.rec_logits = true;
++    return true;
++}
++
++void llama_moe_cache::route_record(const llm_graph_context & g, int32_t il, ggml_tensor * wanted, ggml_tensor * chosen) const {
++    auto & r = pimpl->rl[il];
++    r.rec_logits = false;
++    for (auto [src, dst] : { std::pair<ggml_tensor *, ggml_tensor *>{ wanted, r.wanted }, { chosen, r.chosen } }) {
++        ggml_tensor * t = ggml_cont(g.ctx0, src);
++        t = ggml_reshape_1d(g.ctx0, t, ggml_nelements(t));
++        ggml_tensor * cpy = ggml_cpy(g.ctx0, t, ggml_view_1d(g.ctx0, dst, ggml_nelements(t), 0));
++        ggml_build_forward_expand(g.gf, cpy);
++    }
++}
++
++bool llama_moe_cache::route_rebuild() {
++    const bool res = pimpl->route_changed;
++    pimpl->route_changed = false;
++    return res;
+ }
+ 
+ int64_t llama_moe_cache::copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last) {
+diff --git a/src/llama-moe-cache.h b/src/llama-moe-cache.h
+index 57dd251..e6d15da 100644
+--- a/src/llama-moe-cache.h
++++ b/src/llama-moe-cache.h
+@@ -33,6 +33,13 @@ struct llama_moe_cache_lookup {
+ struct llama_moe_cache_options {
+     int32_t read_ahead  = 0;     // experts per token of the next layer predicted and filled while this layer computes
+     bool    lend        = false; // the banks live in the compute buffer past the bytes small batches use, see llama_moe_cache::bind
++    int32_t wide_prefetch_mb = 0; // MiB of device memory (two stages) for the next layer's uncached experts, read while a large batch computes
++    // cache-aware routing (EXPERIMENTAL, changes the model's answers): batches of at most route_tokens tokens choose
++    // their experts among the cached ones only, so the device runs the whole graph without the host looking up slots
++    // per layer; the experts the router wanted but were not cached are read in the background, at most route_admit
++    // per batch, and become choosable once read. 0 = off
++    int32_t route_tokens = 0;
++    int32_t route_admit  = 128;
+ };
+ 
+ using llama_moe_cache_build_experts_t = ggml_tensor * (*)(ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * mm_ids, bool cached, void * user_data);
+@@ -54,7 +61,7 @@ public:
+     size_t bank_bytes(ggml_backend_t backend) const; // the bytes the banks of backend take
+     void park();                                     // unbind from the compute buffer before the scheduler is replaced
+     bool bind(ggml_backend_t backend, ggml_backend_buffer_t buf, size_t offset); // false: no room, the banks got their own buffer
+-    void begin_ubatch(int64_t n_tokens);             // before each ubatch
++    void begin_ubatch(int64_t n_tokens, int64_t n_outputs = -1); // before each ubatch (n_outputs: rows with logits, -1 unknown)
+     ~llama_moe_cache();
+ 
+     // the experts of w in the cache, nullptr if w is not cached
+@@ -77,6 +84,8 @@ public:
+     // for large batches: copy the experts of w that are in the cache, starting at expert e and up to expert last, to the copy dst of w
+     // returns the number of experts copied, 0 if expert e is not in the cache
+     int64_t copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last);
++    // submit the copies copy_experts queued (it may queue them, to submit many at once); before dst is read
++    void flush_copies();
+ 
+     // for large batches, where the copy dst of w is device memory the host writes in place: the experts of w that are
+     // not in the cache are filled straight into dst like the cache's misses (the fill function, on its lanes), instead
+@@ -88,7 +97,22 @@ public:
+     // layer only. twin() is nullptr for any other layer; experts_of() maps a twin back to the experts it stands for.
+     ggml_tensor * twin(int32_t il, const ggml_tensor * w) const;
+     const ggml_tensor * experts_of(const ggml_tensor * w) const;
+-    void fill_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, const std::vector<int32_t> & experts);
++    // returns whether it waited for the device (after which the host may write dst)
++    bool fill_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, const std::vector<int32_t> & experts);
++    // a graph is about to compute: what an earlier graph read ahead is stale
++    void new_graph();
++
++    // cache-aware routing (see llama_moe_cache_options::route_tokens), for llm_graph_context::build_moe_ffn: the bias
++    // [n_expert] that keeps the router of layer il on the cached experts, nullptr where batches of n_tokens do not
++    // route on the cache. A layer given a bias must record its choice with route_record before its lookup
++    ggml_tensor * route_bias(int32_t il, int64_t n_tokens) const;
++    // the experts the router wanted (unbiased) and chose (biased), [n_expert_used, n_tokens] each
++    void route_record(const llm_graph_context & g, int32_t il, ggml_tensor * wanted, ggml_tensor * chosen) const;
++    // experimental (LLAMA_MOE_ROUTE_HOSTREC): record the router's unbiased logits instead, one copy; the host ranks
++    // them itself, with and without the bias, before the next graph. true where the layer records this way
++    bool route_record_logits(const llm_graph_context & g, int32_t il, ggml_tensor * logits) const;
++    // true once when graphs built before must be built again (the routing turned on)
++    bool route_rebuild();
+     // the host address of t's data where the host writes it in place (a host buffer, or a buffer of a cache device whose
+     // backend exports "ggml_backend_buffer_get_host_base"), nullptr if it has none
+     void * host_ptr(const ggml_tensor * t) const;
+diff --git a/src/llama-vocab.cpp b/src/llama-vocab.cpp
+index 9e83a98..f22f38c 100644
+--- a/src/llama-vocab.cpp
++++ b/src/llama-vocab.cpp
+@@ -2562,7 +2562,8 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
+                 pre_type = LLAMA_VOCAB_PRE_TYPE_QWEN2;
+                 clean_spaces = false;
+             } else if (
+-                    tokenizer_pre == "qwen35") {
++                    tokenizer_pre == "qwen35" ||
++                    tokenizer_pre == "qwen4") { // Qwen4 ships the Qwen3.5 tokenizer under its own label
+                 pre_type = LLAMA_VOCAB_PRE_TYPE_QWEN35;
+                 clean_spaces = false;
+             } else if (
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index f77e6f5..b0fbba1 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -374,10 +374,12 @@ llama_model_qwen4exp::graph::build_hc_mix(
+         // one matmul for both: the hc_down rows, then the hc_inject rows
+         const int64_t n_lo = w_down_inject->ne[1] - hc;
+         ggml_tensor * lo_inject = build_lora_mm(w_down_inject, xn);
+-        // scale the combined rows before the split; both lo and inject use 1/hc
+-        lo_inject = ggml_scale(ctx0, lo_inject, 1.0f / (float) hc);
++        // both lo and inject use 1/hc. each half is scaled on its own, after the split, so the scale is the
++        // head of an element-wise chain a backend can run as one kernel (scale + silu, scale + sigmoid + scale)
+         lo     = ggml_view_2d(ctx0, lo_inject, n_lo, nt, lo_inject->nb[1], 0);
+         inject = ggml_view_2d(ctx0, lo_inject, hc, nt, lo_inject->nb[1], ggml_row_size(lo_inject->type, n_lo));
++        lo     = ggml_scale(ctx0, lo, 1.0f / (float) hc);
++        inject = ggml_scale(ctx0, inject, 1.0f / (float) hc);
+         cb(inject, "hc_inject", il);
+     } else {
+         lo = ggml_scale(ctx0, build_lora_mm(w_down, xn), 1.0f / (float) hc);
+@@ -665,7 +667,34 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
+     cb(cur, "result_norm", -1);
+     res->t_embd = cur;
+ 
+-    cur = build_lora_mm(model.output, cur, model.output_s);
++    // EXPERIMENT: the draft scores only the first n_draft_vocab ids, the others get -inf; the target verifies every
++    // drafted token, so the answer is unchanged, only how many drafts are accepted
++    static const int64_t n_draft_vocab = getenv("LLAMA_MTP_DRAFT_VOCAB") ? atoll(getenv("LLAMA_MTP_DRAFT_VOCAB")) : 0;
++    const int64_t n_vocab_all = model.output->ne[1];
++    // the control tokens (turn ends, tool calls, think tags) sit at the top of the vocab: always scored
++    int64_t n_ctrl = 0;
++    {
++        const auto & vocab = model.vocab;
++        int64_t first = n_vocab_all;
++        while (first > 0 && vocab.is_control((llama_token) (first - 1))) {
++            first--;
++        }
++        n_ctrl = n_vocab_all - first;
++    }
++    if (n_draft_vocab > 0 && n_draft_vocab + n_ctrl < n_vocab_all && model.output_s == nullptr) {
++        const int64_t n_ctrl_first = n_vocab_all - n_ctrl;
++        ggml_tensor * w_lo = ggml_view_2d(ctx0, model.output, model.output->ne[0], n_draft_vocab, model.output->nb[1], 0);
++        ggml_tensor * lo   = build_lora_mm(w_lo, cur);
++        ggml_tensor * mid  = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_ctrl_first - n_draft_vocab, cur->ne[1]), -INFINITY);
++        ggml_tensor * out  = ggml_concat(ctx0, lo, mid, 0);
++        if (n_ctrl > 0) {
++            ggml_tensor * w_hi = ggml_view_2d(ctx0, model.output, model.output->ne[0], n_ctrl, model.output->nb[1], model.output->nb[1]*n_ctrl_first);
++            out = ggml_concat(ctx0, out, build_lora_mm(w_hi, cur), 0);
++        }
++        cur = out;
++    } else {
++        cur = build_lora_mm(model.output, cur, model.output_s);
++    }
+     cb(cur, "result_output", -1);
+     res->t_logits = cur;
+ }

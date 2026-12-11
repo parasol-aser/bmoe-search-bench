@@ -1,0 +1,80 @@
+{
+ "description": "Smoke set: 5 instances of subset.json from its smallest repositories",
+ "benchmark": "SWE-Explore-Bench/SWE-Explore-Bench bench.final.public.jsonl (848 instances)",
+ "seed": 1234,
+ "max_repo_mb": 1024,
+ "quotas": {
+  "multilingual/c": 4,
+  "multilingual/cpp": 4,
+  "multilingual/go": 2,
+  "multilingual/java": 4,
+  "multilingual/js": 2,
+  "multilingual/php": 4,
+  "multilingual/ruby": 4,
+  "multilingual/rust": 4,
+  "multilingual/ts": 2,
+  "pro/go": 5,
+  "pro/js": 5,
+  "pro/python": 4,
+  "pro/ts": 2,
+  "verified/python": 14
+ },
+ "counts": {
+  "total": 5,
+  "by_dataset": {
+   "multilingual": 3,
+   "pro": 1,
+   "verified": 1
+  },
+  "by_language": {
+   "c": 1,
+   "go": 1,
+   "python": 1,
+   "ruby": 1,
+   "rust": 1
+  },
+  "repos": 5
+ },
+ "instances": [
+  {
+   "instance_id": "pallets__flask-5014",
+   "dataset": "verified",
+   "language": "python",
+   "repo": "pallets/flask",
+   "base_commit": "7ee9ceb71e868944a46e1ff00b506772a53a4f1d",
+   "repo_size_kb": 12227
+  },
+  {
+   "instance_id": "jordansissel__fpm-1850",
+   "dataset": "multilingual",
+   "language": "ruby",
+   "repo": "jordansissel/fpm",
+   "base_commit": "809c7269442f6b6e4be7c3d480bb4489caa281c5",
+   "repo_size_kb": 3121
+  },
+  {
+   "instance_id": "future-architect__vuls-01441351c3407abfc21c48a38e28828e1b504e0c",
+   "dataset": "pro",
+   "language": "go",
+   "repo": "future-architect/vuls",
+   "base_commit": "4a28722e4aa14f1d125ae789b9966c658d60c0ed",
+   "repo_size_kb": 33087
+  },
+  {
+   "instance_id": "burntsushi__ripgrep-2576",
+   "dataset": "multilingual",
+   "language": "rust",
+   "repo": "burntsushi/ripgrep",
+   "base_commit": "fed4fea217abbc502f2e823465de903c8f2b623d",
+   "repo_size_kb": 6007
+  },
+  {
+   "instance_id": "jqlang__jq-2658",
+   "dataset": "multilingual",
+   "language": "c",
+   "repo": "jqlang/jq",
+   "base_commit": "c077b95ba2dcaafee39e302cc086bf99fa9248d0",
+   "repo_size_kb": 8220
+  }
+ ]
+}

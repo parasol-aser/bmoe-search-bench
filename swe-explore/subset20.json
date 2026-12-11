@@ -1,0 +1,184 @@
+{
+ "description": "every third instance of subset.json (20)",
+ "benchmark": "SWE-Explore-Bench/SWE-Explore-Bench bench.final.public.jsonl (848 instances)",
+ "seed": 1234,
+ "max_repo_mb": 1024,
+ "quotas": {
+  "multilingual/c": 4,
+  "multilingual/cpp": 4,
+  "multilingual/go": 2,
+  "multilingual/java": 4,
+  "multilingual/js": 2,
+  "multilingual/php": 4,
+  "multilingual/ruby": 4,
+  "multilingual/rust": 4,
+  "multilingual/ts": 2,
+  "pro/go": 5,
+  "pro/js": 5,
+  "pro/python": 4,
+  "pro/ts": 2,
+  "verified/python": 14
+ },
+ "instances": [
+  {
+   "instance_id": "pydata__xarray-4687",
+   "dataset": "verified",
+   "language": "python",
+   "repo": "pydata/xarray",
+   "base_commit": "d3b6aa6d8b997df115a53c001d00222a0f92f63a",
+   "repo_size_kb": 56432
+  },
+  {
+   "instance_id": "tutao__tutanota-1e516e989b3c0221f4af6b297d9c0e4c43e4adc3-vbc0d9ba8f0071fbe982809910959a6ff8884dbbf",
+   "dataset": "pro",
+   "language": "ts",
+   "repo": "tutao/tutanota",
+   "base_commit": "7ebf14a3432c8f0d8b31d48968a08d055bec2002",
+   "repo_size_kb": 299537
+  },
+  {
+   "instance_id": "future-architect__vuls-36456cb151894964ba1683ce7da5c35ada789970",
+   "dataset": "pro",
+   "language": "go",
+   "repo": "future-architect/vuls",
+   "base_commit": "4ae87cc36cb1b1dbc7fd49680d553c8bb47fa8b6",
+   "repo_size_kb": 33087
+  },
+  {
+   "instance_id": "astropy__astropy-14508",
+   "dataset": "verified",
+   "language": "python",
+   "repo": "astropy/astropy",
+   "base_commit": "a3f4ae6cd24d5ecdf49f213d77b3513dd509a06c",
+   "repo_size_kb": 190551
+  },
+  {
+   "instance_id": "faker-ruby__faker-2970",
+   "dataset": "multilingual",
+   "language": "ruby",
+   "repo": "faker-ruby/faker",
+   "base_commit": "37a7ea2cdceae530d79197d887a347a877cd3dd4",
+   "repo_size_kb": 15076
+  },
+  {
+   "instance_id": "phpoffice__phpspreadsheet-3463",
+   "dataset": "multilingual",
+   "language": "php",
+   "repo": "phpoffice/phpspreadsheet",
+   "base_commit": "99a7de3812c9033b80eddbf759efd298cd50c3c5",
+   "repo_size_kb": 85874
+  },
+  {
+   "instance_id": "matplotlib__matplotlib-25122",
+   "dataset": "verified",
+   "language": "python",
+   "repo": "matplotlib/matplotlib",
+   "base_commit": "5ec2bd279729ff534719b8bf238dbbca907b93c5",
+   "repo_size_kb": 493649
+  },
+  {
+   "instance_id": "caddyserver__caddy-5870",
+   "dataset": "multilingual",
+   "language": "go",
+   "repo": "caddyserver/caddy",
+   "base_commit": "fae195ac7eb9f4b0e9436384cd0529a11355e367",
+   "repo_size_kb": 21939
+  },
+  {
+   "instance_id": "ansible__ansible-be59caa59bf47ca78a4760eb7ff38568372a8260-v1055803c3a812189a1133297f7f5468579283f86",
+   "dataset": "pro",
+   "language": "python",
+   "repo": "ansible/ansible",
+   "base_commit": "98726ad86c27b4cbd607f7be97ae0f56461fcc03",
+   "repo_size_kb": 267210
+  },
+  {
+   "instance_id": "jqlang__jq-2658",
+   "dataset": "multilingual",
+   "language": "c",
+   "repo": "jqlang/jq",
+   "base_commit": "c077b95ba2dcaafee39e302cc086bf99fa9248d0",
+   "repo_size_kb": 8220
+  },
+  {
+   "instance_id": "sharkdp__bat-1892",
+   "dataset": "multilingual",
+   "language": "rust",
+   "repo": "sharkdp/bat",
+   "base_commit": "59d4cfb75c1a17a26b2b38956ee08d8c53f04e04",
+   "repo_size_kb": 35345
+  },
+  {
+   "instance_id": "axios__axios-5085",
+   "dataset": "multilingual",
+   "language": "js",
+   "repo": "axios/axios",
+   "base_commit": "85740c3e7a1fa48346dfcbd4497f463ccb1c1b05",
+   "repo_size_kb": 31743
+  },
+  {
+   "instance_id": "pylint-dev__pylint-6386",
+   "dataset": "verified",
+   "language": "python",
+   "repo": "pylint-dev/pylint",
+   "base_commit": "754b487f4d892e3d4872b6fc7468a71db4e31c13",
+   "repo_size_kb": 42394
+  },
+  {
+   "instance_id": "burntsushi__ripgrep-2576",
+   "dataset": "multilingual",
+   "language": "rust",
+   "repo": "burntsushi/ripgrep",
+   "base_commit": "fed4fea217abbc502f2e823465de903c8f2b623d",
+   "repo_size_kb": 6007
+  },
+  {
+   "instance_id": "NodeBB__NodeBB-767973717be700f46f06f3e7f4fc550c63509046-vnan",
+   "dataset": "pro",
+   "language": "js",
+   "repo": "NodeBB/NodeBB",
+   "base_commit": "a2ebf53b6098635c3abcab3fd9144c766e32b350",
+   "repo_size_kb": 115737
+  },
+  {
+   "instance_id": "fmtlib__fmt-3729",
+   "dataset": "multilingual",
+   "language": "cpp",
+   "repo": "fmtlib/fmt",
+   "base_commit": "5cfd28d476c6859617878f951931b8ce7d36b9df",
+   "repo_size_kb": 18155
+  },
+  {
+   "instance_id": "valkey-io__valkey-1499",
+   "dataset": "multilingual",
+   "language": "c",
+   "repo": "valkey-io/valkey",
+   "base_commit": "93b701d8d48eaf87077e707dd77eaaed0e66900f",
+   "repo_size_kb": 307446
+  },
+  {
+   "instance_id": "element-hq__element-web-ce554276db97b9969073369fefa4950ca8e54f84-vnan",
+   "dataset": "pro",
+   "language": "js",
+   "repo": "element-hq/element-web",
+   "base_commit": "16e92a4d8cb66c10c46eb9d94d9e2b82d612108a",
+   "repo_size_kb": 640670
+  },
+  {
+   "instance_id": "projectlombok__lombok-3486",
+   "dataset": "multilingual",
+   "language": "java",
+   "repo": "projectlombok/lombok",
+   "base_commit": "28e5ddb075b61525ba686f3ed6ecbf7f762fc558",
+   "repo_size_kb": 81686
+  },
+  {
+   "instance_id": "future-architect__vuls-01441351c3407abfc21c48a38e28828e1b504e0c",
+   "dataset": "pro",
+   "language": "go",
+   "repo": "future-architect/vuls",
+   "base_commit": "4a28722e4aa14f1d125ae789b9966c658d60c0ed",
+   "repo_size_kb": 33087
+  }
+ ]
+}

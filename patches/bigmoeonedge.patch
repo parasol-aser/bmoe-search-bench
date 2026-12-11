@@ -1,0 +1,469 @@
+diff --git a/core/include/bmoe/config.h b/core/include/bmoe/config.h
+index fc47ef1..c363c45 100644
+--- a/core/include/bmoe/config.h
++++ b/core/include/bmoe/config.h
+@@ -137,6 +137,21 @@ struct MoeStreamConfig {
+     // - read-ahead: the next layer's router, applied to this layer's input, names this many experts
+     //   per token that are filled while this layer computes. 0 is off.
+     int device_cache_read_ahead = 0;
++    // - small prefill: a prompt whose new tokens number at most this many is prefilled in pieces no
++    //   wider than the batches the cache serves (llama_moe_cache::max_small_batch), so a short
++    //   follow-up (a tool result, a user turn) computes from the cache like the answer does, instead
++    //   of in a wide pass that copies every routed expert and reads each one the cache does not hold
++    //   from the file. 0 is off.
++    int device_cache_small_prefill = 0;
++    // - wide prefetch: MiB of device memory (two stages) into which the fill lanes read the next
++    //   layer's experts the cache does not hold while a wide pass computes this layer, so that its
++    //   misses are copied by the device instead of read while the device waits. 0 is off.
++    int device_cache_wide_prefetch_mb = 0;
++    // - cache-aware routing (CHANGES THE ANSWERS): batches of at most this many tokens (generation, a
++    //   draft's verify batch) choose their experts among the cached ones only, so the graphics card runs
++    //   the whole token without the host looking up the cache per layer; the experts wanted but not
++    //   cached are read in the background and become choosable later. On once the cache is full. 0 is off.
++    int device_cache_route = 0;
+     // EXPERIMENTAL: the device cache lives in the compute buffer past what small batches use, and a prompt's
+     // wide passes take that memory while they run; the cache empties before each and refills from the
+     // misses after (llama_context_params::moe_cache_lend). One reservation serves the prompt and the
+@@ -474,6 +489,9 @@ struct MoeStreamConfig {
+     static constexpr float substitute_lambda_max = 1.0f;      // the whole score range: residency always wins
+     static constexpr float device_cache_cpu_share_max = 1.0f; // every miss on the host: the cache stops learning
+     static constexpr int device_cache_read_ahead_max = 64; // a layer's worth of experts on the widest routers measured
++    static constexpr int device_cache_small_prefill_max = 1 << 20; // tokens; past any context in use
++    static constexpr int device_cache_wide_prefetch_mb_max = 1 << 16; // MiB; past any layer's experts
++    static constexpr int device_cache_route_max = 1 << 16; // tokens; a routed batch reads no host experts, so any width
+ };
+ 
+ // Where the draft tokens of a speculative step come from. The verify half of the loop is identical
+@@ -544,6 +562,18 @@ struct SpecConfig {
+     // at decode, a prompt chunk in pieces this wide at prefill (Session::open, and the placement
+     // probe that fits it beside the target).
+     static constexpr int draft_context_ubatch = 32;
++    // The width the draft context is opened at when asked for more than the floor above: a wider one
++    // walks a prompt in fewer passes, and reserves an output buffer that grows with it.
++    int draft_ubatch = draft_context_ubatch;
++    static constexpr int draft_ubatch_limit = 1024;
++    // MTP and drafter: ask the n-gram source first, and the weights only on a step it has no match for.
++    // A draft read off the text costs nothing, and the verify half does not care who drafted.
++    bool ngram_first = false;
++    // With ngram_first: the width of a draft read off the text where the match behind it is long (at least
++    // ngram_wide_match tokens), which is a verbatim copy under way. 0 keeps draft_max for every draft.
++    int ngram_draft_max = 0;
++    static constexpr int ngram_wide_match = 6;
++    int widest_draft() const { return ngram_first && ngram_draft_max > draft_max ? ngram_draft_max : draft_max; }
+ 
+     // MTP and drafter. Confidence floor for continuing to draft, as the head's own probability for the
+     // token it is proposing. At 0 the head is asked for draft_max tokens unconditionally, however
+@@ -1057,6 +1087,9 @@ template <class Config> Config held_on_cores(Config cfg) {
+     cfg.moe.device_cache_fill_lanes = 0;
+     cfg.moe.device_cache_fill_delay_us = 0;
+     cfg.moe.device_cache_read_ahead = 0;
++    cfg.moe.device_cache_small_prefill = 0;
++    cfg.moe.device_cache_wide_prefetch_mb = 0;
++    cfg.moe.device_cache_route = 0;
+     cfg.buft_overrides.clear();
+     cfg.trial.answer_device.clear();
+     cfg.trial.answer_prompt_per_token = -1.0f; // the check's weighing, with no device left to compare
+diff --git a/core/include/bmoe/session.h b/core/include/bmoe/session.h
+index a38bddc..b0b4a63 100644
+--- a/core/include/bmoe/session.h
++++ b/core/include/bmoe/session.h
+@@ -141,6 +141,9 @@ struct GenerateRequest {
+     std::string prompt;
+     int n_predict = 32;
+     bool think = false; // RunConfig::think's default
++    // With think on, the template's own `reasoning_effort` (Qwen4: xhigh | high | low), handed to it as a kwarg.
++    // Empty: the template's default. A template that knows no such argument ignores it.
++    std::string reasoning_effort;
+     bool clear_kv = true;
+     // Populate TokenMetrics::text / ::reasoning on every token. Building them means parsing the
+     // WHOLE generation so far — the chat parser cannot resume — so it is O(n) per token and O(n²)
+diff --git a/core/src/engine/draft_driver.cpp b/core/src/engine/draft_driver.cpp
+index c606015..9317702 100644
+--- a/core/src/engine/draft_driver.cpp
++++ b/core/src/engine/draft_driver.cpp
+@@ -67,7 +67,7 @@ draft_context_params(const DraftKind & kind, const SpecConfig & spec, const llam
+     // rate. n_batch stays as it is - the driver sizes its internal batch from it and must still
+     // accept a whole prefill chunk, which llama.cpp then splits into ubatches of the width below.
+     d.n_ubatch =
+-        std::min<uint32_t>(target.n_ubatch, (uint32_t) std::max(spec.draft_max + 1, SpecConfig::draft_context_ubatch));
++        std::min<uint32_t>(target.n_ubatch, (uint32_t) std::max(spec.draft_max + 1, std::max(spec.draft_ubatch, SpecConfig::draft_context_ubatch)));
+     return d;
+ }
+ 
+diff --git a/core/src/engine/session.cpp b/core/src/engine/session.cpp
+index cca061d..f407904 100644
+--- a/core/src/engine/session.cpp
++++ b/core/src/engine/session.cpp
+@@ -72,8 +72,12 @@ namespace {
+ // 0, a penalty, or a bias. The cutoffs and the seed only shape a draw, which greedy decoding never
+ // makes.
+ bool request_moves_choice(const RequestSampling & r) {
+-    return (r.temp && *r.temp > 0.0f) || r.repeat_penalty != 1.0f || r.frequency_penalty != 0.0f ||
+-           r.presence_penalty != 0.0f || !r.logit_bias.empty();
++    // The penalties are optional: one the request leaves out is off, not a value that moves the choice
++    // (an empty optional compares unequal to every number, which once turned speculation off for any
++    // request that sent a temperature, 0 included).
++    return (r.temp && *r.temp > 0.0f) || (r.repeat_penalty && *r.repeat_penalty != 1.0f) ||
++           (r.frequency_penalty && *r.frequency_penalty != 0.0f) ||
++           (r.presence_penalty && *r.presence_penalty != 0.0f) || !r.logit_bias.empty();
+ }
+ 
+ using detail::batch_fill;
+@@ -154,15 +158,29 @@ position_logprobs(const float * logits, int n_vocab, const llama_vocab * vocab,
+     return out;
+ }
+ 
++// The first index of the largest logit, exactly as a scan in order with `>` finds it (a NaN is never
++// larger, and a NaN first logit stays the answer). Two passes of fixed-width lanes, which the compiler
++// turns into vector code; the scan with its running index it does not, and at a quarter of a million
++// logits per verified token that scan was a measurable part of a decode.
+ llama_token argmax(const float * logits, int n_vocab) {
+-    llama_token best = 0;
+-    float best_v = logits[0];
+-    for (int v = 1; v < n_vocab; ++v)
+-        if (logits[v] > best_v) {
+-            best_v = logits[v];
+-            best = v;
+-        }
+-    return best;
++    constexpr int W = 16;
++    float lane[W];
++    for (float & m : lane) m = logits[0];
++    int v = 0;
++    for (; v + W <= n_vocab; v += W)
++        for (int j = 0; j < W; ++j) lane[j] = logits[v + j] > lane[j] ? logits[v + j] : lane[j];
++    for (; v < n_vocab; ++v) lane[0] = logits[v] > lane[0] ? logits[v] : lane[0];
++    float best_v = lane[0];
++    for (int j = 1; j < W; ++j) best_v = lane[j] > best_v ? lane[j] : best_v;
++
++    for (v = 0; v + W <= n_vocab; v += W) {
++        int hit = 0;
++        for (int j = 0; j < W; ++j) hit |= logits[v + j] == best_v;
++        if (hit) break;
++    }
++    for (; v < n_vocab; ++v)
++        if (logits[v] == best_v) return v;
++    return 0;
+ }
+ 
+ // The generation phase's running measurement state, and the one place a generated token's cost is
+@@ -302,6 +320,10 @@ dense_bytes_per_layer(const GgufOffsets & offs, const std::vector<LayerExperts>
+     return out;
+ }
+ 
++// The widest batch a device expert cache serves (llama_moe_cache::max_small_batch, internal to
++// llama.cpp): a wider one is computed from a copy of the experts it routes to.
++constexpr int kDeviceCacheServedBatch = 32;
++
+ // Width of one prefill piece under a prefill device: one ubatch, so a decode call is one graph.
+ int prefill_piece(const SessionConfig & cfg) {
+     return cfg.n_ubatch > 0 ? std::min(cfg.n_ubatch, cfg.n_batch) : cfg.n_batch;
+@@ -486,6 +508,9 @@ struct Session::Impl {
+     // OUTSIDE the target decode. It used to land in loop_overhead_ms together with sampling and
+     // rendering, where it could only be inferred by differencing against an unspeculated run.
+     double mtp_draft_seconds = 0.0;
++    // The split of the above and of the drafts by who made them (logged per turn).
++    double head_pass_seconds = 0.0, catchup_seconds = 0.0;
++    long long head_steps = 0, text_steps = 0, text_drafted = 0, text_accepted = 0;
+     // Flash bytes those passes streamed. The MTP block is a MoE layer of its own, so drafting has
+     // an I/O cost as well as a compute one — and it is invisible to the route trace, whose framing
+     // brackets the target decode only. Without this the growth in bytes/token under speculation
+@@ -765,6 +790,8 @@ bool Session::render_chat(const GenerateRequest & req, std::string & prompt, std
+         // The same inputs a turn builds (Turn::render_prompt), from the request's messages alone.
+         common_chat_templates_inputs inputs;
+         detail::build_turn_inputs(inputs, detail::to_common_messages(req.messages), req.think, im.think_ctl);
++        if (req.think && !req.reasoning_effort.empty())
++            inputs.chat_template_kwargs["reasoning_effort"] = "\"" + req.reasoning_effort + "\"";
+         detail::add_tools(inputs, req.tools, req.tool_choice, req.parallel_tool_calls, im.parallel_tool_calls);
+         inputs.json_schema = req.json_schema;
+         prompt = common_chat_templates_apply(im.chat_tmpls.get(), inputs).prompt.str();
+@@ -1517,7 +1544,7 @@ bool Session::Impl::create_contexts(Opening & o) {
+     // Rejecting a draft means rewinding the KV to the last accepted position. With recurrent-state
+     // snapshots the rewind is a cheap restore; without them llama.cpp has to fall back to replaying
+     // the sequence, which would hand back exactly the decode the speculation just saved.
+-    if (cfg.spec.enabled()) cparams.n_rs_seq = (uint32_t) cfg.spec.draft_max;
++    if (cfg.spec.enabled()) cparams.n_rs_seq = (uint32_t) cfg.spec.widest_draft();
+     // The device-side expert cache is armed only on the second creation (see open()): with it on,
+     // the expert matmuls read its slots rather than the host tensors, so the capture warm-up, which
+     // finds those tensors by the nodes that read them, runs on a context without it.
+@@ -1529,6 +1556,8 @@ bool Session::Impl::create_contexts(Opening & o) {
+     // How the misses are served: all lossless, each compared with the plain upload by the gates.
+     if (device_cache_armed) {
+         cparams.moe_cache_read_ahead = cfg.moe.device_cache_read_ahead;
++        cparams.moe_cache_wide_prefetch_mb = cfg.moe.device_cache_wide_prefetch_mb;
++        cparams.moe_cache_route = cfg.moe.device_cache_route;
+         cparams.moe_cache_lend = cfg.moe.device_cache_lend;
+     }
+ 
+@@ -1813,9 +1842,9 @@ bool Session::Impl::init_speculation(Opening & o) {
+     // lets the n-gram source reuse the whole verify half without a draft context.
+     if (cfg.spec.enabled()) {
+         // One batch for the session, wide enough for the larger of its two roles.
+-        mtp_batch = llama_batch_init(std::max(cfg.n_batch, cfg.spec.draft_max + 1), /*embd*/ 0, /*n_seq_max*/ 1);
++        mtp_batch = llama_batch_init(std::max(cfg.n_batch, cfg.spec.widest_draft() + 1), /*embd*/ 0, /*n_seq_max*/ 1);
+         mtp_batch_owned = true;
+-        draft_buf.reserve((size_t) cfg.spec.draft_max);
++        draft_buf.reserve((size_t) cfg.spec.widest_draft());
+     }
+     // The window a checkpoint is judged against is the attention's, and a memory with a recurrent
+     // part reports that part's one position as its minimum, never the window's start: such a model
+@@ -3392,6 +3421,7 @@ struct Session::Impl::Turn {
+     // one batch, and what that decode cost.
+     struct Step {
+         int n_draft = 0;
++        bool from_text = false; // drafted by the n-gram source
+         double draft_s = 0.0; // this group's drafting + catch-up
+         bool wide = false;
+         double overhead = 0.0; // everything since the previous decode returned
+@@ -3571,6 +3601,9 @@ struct Session::Impl::Turn {
+             // A grammar holds the answer from its first token, so the model is asked not to reason first.
+             prefilled_answer =
+                 detail::build_turn_inputs(inputs, im.chat_history, req.think && req.grammar.empty(), im.think_ctl);
++            // the template's own effort level (GenerateRequest::reasoning_effort), only while it reasons
++            if (req.think && req.grammar.empty() && !req.reasoning_effort.empty())
++                inputs.chat_template_kwargs["reasoning_effort"] = "\"" + req.reasoning_effort + "\"";
+             // The tools go to the template, which writes them in the syntax this model was trained
+             // on, and the parser built from the same call reads the model's calls back out.
+             if (replace)
+@@ -3854,7 +3887,14 @@ struct Session::Impl::Turn {
+         // llama_decode, a batch would be split into ubatches whose last one could be one token wide —
+         // the shape of the decode graph that follows, which llama.cpp would then reuse without
+         // re-scheduling it.
+-        const int pf_step = im.prefill ? prefill_piece(im.cfg) : im.cfg.n_batch;
++        int pf_step = im.prefill ? prefill_piece(im.cfg) : im.cfg.n_batch;
++        // A short follow-up through a device expert cache goes in pieces the cache serves: a wider
++        // piece is computed apart from the cache, every expert it routes to copied out and each one
++        // the cache does not hold read from the file, which costs a 100-token tool result about as
++        // much as a 2000-token prompt (Qwen3.6-35B on a unified-memory GPU: 1.8 s either way).
++        if (im.device_cache_armed && im.cfg.moe.device_cache_small_prefill > 0 &&
++            n_prompt - (int) n_common <= im.cfg.moe.device_cache_small_prefill)
++            pf_step = std::min(pf_step, kDeviceCacheServedBatch);
+         arena_read0 = im.prefill ? im.prefill->arena_read_bytes() : 0;
+         arena_cache0 = im.prefill ? im.prefill->arena_cache_bytes() : 0;
+         arena_stall0 = im.prefill ? im.prefill->arena_stall_seconds() : 0.0;
+@@ -4090,7 +4130,26 @@ struct Session::Impl::Turn {
+         const auto d0 = clock_t_::now();
+         const uint64_t db0 = moe.enabled ? im.source.stats().read_bytes : 0;
+         im.draft_buf.clear();
+-        if (driver_on) {
++        // The text first where asked: a match costs no pass, and a step without one falls to the weights.
++        if (driver_on && im.cfg.spec.ngram_first) {
++            // A long match first, at the wider width: a copy under way is the draft that is accepted whole.
++            if (im.cfg.spec.ngram_draft_max > im.cfg.spec.draft_max)
++                s.n_draft = ngram_draft(mtp_ctx, tok, std::min(im.cfg.spec.ngram_draft_max, room),
++                                        std::max(im.cfg.spec.ngram_min_match, SpecConfig::ngram_wide_match),
++                                        std::max(im.cfg.spec.ngram_max_match, SpecConfig::ngram_wide_match), im.draft_buf);
++            if (s.n_draft == 0)
++                s.n_draft = ngram_draft(mtp_ctx, tok, std::min(im.cfg.spec.draft_max, room), im.cfg.spec.ngram_min_match,
++                                        im.cfg.spec.ngram_max_match, im.draft_buf);
++            s.from_text = s.n_draft > 0;
++            if (s.from_text) {
++                ++im.text_steps;
++                im.text_drafted += s.n_draft;
++            }
++        }
++        if (s.from_text) {
++            // Nothing was written to the draft context: the catch-up after the verify is all it needs.
++        } else if (driver_on) {
++            ++im.head_steps;
+             common_speculative_draft_params & dp =
+                 common_speculative_get_draft_params(im.draft_driver.get(), /*seq*/ 0);
+             dp.drafting = true;
+@@ -4122,6 +4181,7 @@ struct Session::Impl::Turn {
+         im.mtp_drafted += s.n_draft;
+         if (s.n_draft > 0) ++im.drafted_steps;
+         s.draft_s += secs(d0, clock_t_::now());
++        if (driver_on && !s.from_text) im.head_pass_seconds += secs(d0, clock_t_::now());
+         if (moe.enabled) im.mtp_draft_read_bytes += im.source.stats().read_bytes - db0;
+         return true;
+     }
+@@ -4209,6 +4269,7 @@ struct Session::Impl::Turn {
+         }
+         if (!spec_on) return true;
+         im.mtp_accepted += s.n_acc;
++        if (s.from_text) im.text_accepted += s.n_acc;
+ 
+         // Catch the draft context up on the ACCEPTED PREFIX ONLY.
+         //
+@@ -4235,6 +4296,7 @@ struct Session::Impl::Turn {
+             if (!common_speculative_process(im.draft_driver.get(), to_common_batch(im.mtp_batch)))
+                 return fail(RunError::Failed, "the draft context failed to process the verify batch");
+             s.draft_s += secs(p0, clock_t_::now());
++            im.catchup_seconds += secs(p0, clock_t_::now());
+             if (moe.enabled) im.mtp_draft_read_bytes += im.source.stats().read_bytes - pb0;
+         }
+         im.mtp_draft_seconds += s.draft_s;
+@@ -4545,6 +4607,12 @@ struct Session::Impl::Turn {
+         s.drafted_steps = im.drafted_steps - mtp0_drafted_steps;
+         s.mtp_draft_s_per_token = n_gen > 0 ? (im.mtp_draft_seconds - mtp0_draft_s) / n_gen : 0.0;
+         s.mtp_draft_read_mib = (double) (im.mtp_draft_read_bytes - mtp0_draft_bytes) / (1024.0 * 1024.0);
++        if (driver_on)
++            log_printf(LogLevel::Info,
++                       "draft split (session totals): head %.3f s over %lld steps, catch-up %.3f s over %lld decodes, "
++                       "text %lld steps drafted %lld accepted %lld, all drafted %lld accepted %lld",
++                       im.head_pass_seconds, im.head_steps, im.catchup_seconds, im.mtp_decodes, im.text_steps,
++                       im.text_drafted, im.text_accepted, im.mtp_drafted, im.mtp_accepted);
+         if (moe.predict_log) {
+             // Session totals, not a per-generation delta: these are an accuracy estimate, and every
+             // turn's routings are equally valid samples of it. See RunSummary.
+diff --git a/core/src/params.cpp b/core/src/params.cpp
+index a856e4f..9331f57 100644
+--- a/core/src/params.cpp
++++ b/core/src/params.cpp
+@@ -630,6 +630,51 @@ std::vector<ParamDesc> build() {
+         d.details = "Experimental: guesses the next layer's experts and fetches them early. 0 is off.";
+         t.push_back(d);
+     }
++    {
++        ParamDesc d =
++            row("device-cache-small-prefill", "Device cache serves short prompts", G::Cache, L::Experimental,
++                "With a device expert cache, a prompt whose new tokens number at most N is prefilled in "
++                "pieces the cache serves (32 tokens), computing from the cache as an answer does, instead of "
++                "in one wide pass that copies every routed expert and reads the ones the cache does not hold "
++                "from the file. For the short follow-ups of a multi-turn chat. Output is the same model's; "
++                "the batch width can move the last bits. 0 is off.");
++        d.value_hint = "N";
++        bounds(d, 0, MoeStreamConfig::device_cache_small_prefill_max, "tokens");
++        special(d, "0", "off");
++        bind_int(d, [](RunConfig & c) -> int & { return c.moe.device_cache_small_prefill; });
++        d.details = "Experimental: short follow-up prompts are computed from the graphics card's expert cache. 0 is off.";
++        t.push_back(d);
++    }
++    {
++        ParamDesc d =
++            row("device-cache-wide-prefetch", "Device cache wide prefetch", G::Cache, L::Experimental,
++                "With a device expert cache the host writes in place, MiB of device memory, in two stages, "
++                "into which the fill lanes read the next layer's experts the cache does not hold while a "
++                "wide pass (a long prompt) computes this layer; that layer's misses are then copied by the "
++                "device instead of read from the file while it waits. Same answers. 0 is off.");
++        d.value_hint = "MB";
++        bounds(d, 0, MoeStreamConfig::device_cache_wide_prefetch_mb_max, "MiB");
++        special(d, "0", "off");
++        bind_int(d, [](RunConfig & c) -> int & { return c.moe.device_cache_wide_prefetch_mb; });
++        d.details = "Experimental: long prompts read the next layer's experts while this one computes. 0 is off.";
++        t.push_back(d);
++    }
++    {
++        ParamDesc d =
++            row("device-cache-route", "Device cache routing", G::Cache, L::Experimental,
++                "With a device expert cache the host writes in place, batches of at most this many tokens "
++                "(generation, a draft's verify batch) choose their experts among the cached ones only: the "
++                "graphics card runs the whole token without stopping at each layer for the host to look up "
++                "the cache. An expert the router wanted but the cache did not hold is replaced by the next "
++                "best cached one, and read in the background for later tokens. Changes the answers. On once "
++                "the cache is full. 0 is off.");
++        d.value_hint = "tokens";
++        bounds(d, 0, MoeStreamConfig::device_cache_route_max, "tokens");
++        special(d, "0", "off");
++        bind_int(d, [](RunConfig & c) -> int & { return c.moe.device_cache_route; });
++        d.details = "Experimental, changes the answers: generation picks among the cached experts only. 0 is off.";
++        t.push_back(d);
++    }
+     {
+         ParamDesc d = row("io-threads", "Read lanes", G::Streaming, L::Advanced,
+                           "Parallel expert-read lanes, including the calling thread. 1 is the serial baseline.");
+@@ -1369,6 +1414,34 @@ std::vector<ParamDesc> build() {
+         bind_float(d, [](RunConfig & c) -> float & { return c.spec.draft_p_min; });
+         t.push_back(d);
+     }
++    {
++        ParamDesc d = row("draft-ngram-first", "N-gram before the weights", G::Speculation, L::Advanced,
++                          "EXPERIMENTAL: MTP and drafter: draft from the text where the recent tokens repeat "
++                          "(the n-gram source), and from the weights only on a step with no match.");
++        d.type = ParamType::Bool;
++        d.flag.clear();
++        d.switches = {{"--draft-ngram-first", "true"}};
++        bind_bool(d, [](RunConfig & c) -> bool & { return c.spec.ngram_first; });
++        t.push_back(d);
++    }
++    {
++        ParamDesc d = row("draft-ngram-max", "N-gram draft width on a long match", G::Speculation, L::Advanced,
++                          "EXPERIMENTAL: with --draft-ngram-first, tokens drafted from the text where at least "
++                          "6 tokens match (a verbatim copy). 0 keeps --draft for every draft.");
++        d.value_hint = "N";
++        bounds(d, 0, SpecConfig::draft_max_limit, "tokens");
++        bind_int(d, [](RunConfig & c) -> int & { return c.spec.ngram_draft_max; });
++        t.push_back(d);
++    }
++    {
++        ParamDesc d = row("draft-ubatch", "Draft context width", G::Speculation, L::Advanced,
++                          "EXPERIMENTAL: MTP and drafter: positions the draft context computes in one pass. "
++                          "Wider walks a prompt in fewer passes and reserves more memory.");
++        d.value_hint = "N";
++        bounds(d, SpecConfig::draft_context_ubatch, SpecConfig::draft_ubatch_limit, "tokens");
++        bind_int(d, [](RunConfig & c) -> int & { return c.spec.draft_ubatch; });
++        t.push_back(d);
++    }
+     {
+         ParamDesc d = row("ngram-min-match", "N-gram min match", G::Speculation, L::Advanced,
+                           "N-gram only: shortest run of matching tokens allowed to draft.");
+diff --git a/server/chat_turn.h b/server/chat_turn.h
+index adaca10..c17dabf 100644
+--- a/server/chat_turn.h
++++ b/server/chat_turn.h
+@@ -18,6 +18,7 @@ struct ChatRequest {
+     std::optional<bool> parallel_tool_calls;
+     int n_predict = 0;
+     bool think = false;      // RunConfig::think's default
++    std::string reasoning_effort; // GenerateRequest::reasoning_effort
+     std::string json_schema; // serialized schema for this request; empty means unconstrained
+     // The request's own sampling and output controls (request_sampling.h), handed to the engine as
+     // GenerateRequest's fields of the same names. Unset: the session's settings.
+diff --git a/server/engine_host.cpp b/server/engine_host.cpp
+index fe17539..ea3f2af 100644
+--- a/server/engine_host.cpp
++++ b/server/engine_host.cpp
+@@ -502,6 +502,7 @@ ChatOutcome EngineHost::chat(const ChatRequest & req,
+     }
+     gr.n_predict = req.n_predict;
+     gr.think = req.think;
++    gr.reasoning_effort = req.reasoning_effort;
+     gr.json_schema = req.json_schema;
+     gr.render_text = true;
+     gr.stop = stop;
+diff --git a/server/http_server.cpp b/server/http_server.cpp
+index d7c863e..26067d6 100644
+--- a/server/http_server.cpp
++++ b/server/http_server.cpp
+@@ -1023,6 +1023,7 @@ int count_prompt_tokens(App & app, const ChatRequest & turn) {
+     gr.tools = turn.tools;
+     gr.tool_choice = turn.tool_choice;
+     gr.think = turn.think;
++    gr.reasoning_effort = turn.reasoning_effort;
+     gr.json_schema = turn.json_schema;
+     int n = -1;
+     app.host.with_session([&](const HostedSession & s) {
+@@ -1122,6 +1123,7 @@ void register_llama_routes(httplib::Server & svr, App & app) {
+         gr.tools = cr.turn.tools;
+         gr.tool_choice = cr.turn.tool_choice;
+         gr.think = cr.turn.think;
++        gr.reasoning_effort = cr.turn.reasoning_effort;
+         gr.json_schema = cr.turn.json_schema;
+         std::string prompt;
+         bool rendered = false;
+diff --git a/server/openai_chat.cpp b/server/openai_chat.cpp
+index 846d1be..9c731a4 100644
+--- a/server/openai_chat.cpp
++++ b/server/openai_chat.cpp
+@@ -289,7 +289,20 @@ bool parse_chat_request(const json & body, const RunConfig & cfg, OpenAiChatRequ
+                body["chat_template_kwargs"]["enable_thinking"].is_boolean()) {
+         turn.think = body["chat_template_kwargs"]["enable_thinking"].get<bool>();
+     } else if (body.contains("reasoning_effort") && body["reasoning_effort"].is_string()) {
+-        turn.think = body["reasoning_effort"].get<std::string>() != "none";
++        const std::string e = body["reasoning_effort"].get<std::string>();
++        turn.think = e != "none" && e != "off";
++    }
++    // The effort level itself reaches a template that reads it (Qwen4's: xhigh, high, low). Plain words only:
++    // the value is written into the template's JSON context as a string.
++    if (turn.think && body.contains("reasoning_effort") && body["reasoning_effort"].is_string()) {
++        const std::string e = body["reasoning_effort"].get<std::string>();
++        const bool word = !e.empty() && e.size() <= 16 &&
++                          std::all_of(e.begin(), e.end(), [](char c) { return (c >= 'a' && c <= 'z') || c == '_'; });
++        if (!word) {
++            err = "reasoning_effort must be a lower-case word";
++            return false;
++        }
++        turn.reasoning_effort = e;
+     }
+ 
+     out.stream = body.contains("stream") && body["stream"].is_boolean() && body["stream"].get<bool>();

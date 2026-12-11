@@ -1,0 +1,18 @@
+# large or machine-specific: rebuilt by the setup scripts
+models/
+BigMoeOnEdge/
+server-data/
+logs/
+*.log
+.venv/
+__pycache__/
+scripts/local.env
+scripts/queue2.sh
+# third-party code and data (pinned and fetched by scripts/setup_benchmarks.sh)
+swe-explore/third_party/
+swe-explore/data/
+swe-explore/repos/
+swe-explore/paper/
+# benchmark results
+runs/
+results.md

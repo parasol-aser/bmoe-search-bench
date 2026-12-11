@@ -1,0 +1,184 @@
+{
+ "description": "every third instance of subset.json starting at the second (20): disjoint from subset20.json",
+ "benchmark": "SWE-Explore-Bench/SWE-Explore-Bench bench.final.public.jsonl (848 instances)",
+ "seed": 1234,
+ "max_repo_mb": 1024,
+ "quotas": {
+  "multilingual/c": 4,
+  "multilingual/cpp": 4,
+  "multilingual/go": 2,
+  "multilingual/java": 4,
+  "multilingual/js": 2,
+  "multilingual/php": 4,
+  "multilingual/ruby": 4,
+  "multilingual/rust": 4,
+  "multilingual/ts": 2,
+  "pro/go": 5,
+  "pro/js": 5,
+  "pro/python": 4,
+  "pro/ts": 2,
+  "verified/python": 14
+ },
+ "instances": [
+  {
+   "instance_id": "micropython__micropython-10095",
+   "dataset": "multilingual",
+   "language": "c",
+   "repo": "micropython/micropython",
+   "base_commit": "cc26bf7406dac7822de347d14a9935c101d7e8aa",
+   "repo_size_kb": 77955
+  },
+  {
+   "instance_id": "fmtlib__fmt-2317",
+   "dataset": "multilingual",
+   "language": "cpp",
+   "repo": "fmtlib/fmt",
+   "base_commit": "ece4b4b33a96db77beccca3957505e689cbc4279",
+   "repo_size_kb": 18155
+  },
+  {
+   "instance_id": "fmtlib__fmt-2457",
+   "dataset": "multilingual",
+   "language": "cpp",
+   "repo": "fmtlib/fmt",
+   "base_commit": "4b8bda25c05d9f959ffed9a0580f0ded623177e5",
+   "repo_size_kb": 18155
+  },
+  {
+   "instance_id": "google__gson-1014",
+   "dataset": "multilingual",
+   "language": "java",
+   "repo": "google/gson",
+   "base_commit": "7719e73a108c450666613c279bedaed724cd9cc9",
+   "repo_size_kb": 23696
+  },
+  {
+   "instance_id": "reactivex__rxjava-7597",
+   "dataset": "multilingual",
+   "language": "java",
+   "repo": "reactivex/rxjava",
+   "base_commit": "13a8d83656940dce0c18e8e0a2a17ac157dd1ddb",
+   "repo_size_kb": 181238
+  },
+  {
+   "instance_id": "briannesbitt__carbon-2665",
+   "dataset": "multilingual",
+   "language": "php",
+   "repo": "briannesbitt/carbon",
+   "base_commit": "01bc4cdefe98ef58d1f9cb31bdbbddddf2a88f7a",
+   "repo_size_kb": 22213
+  },
+  {
+   "instance_id": "laravel__framework-52680",
+   "dataset": "multilingual",
+   "language": "php",
+   "repo": "laravel/framework",
+   "base_commit": "bb670ae486579b6121dc21f3dee35a1b50825746",
+   "repo_size_kb": 109505
+  },
+  {
+   "instance_id": "fluent__fluentd-3328",
+   "dataset": "multilingual",
+   "language": "ruby",
+   "repo": "fluent/fluentd",
+   "base_commit": "07df9a0d850a4f03d95ac82e3d818a90631ad9d3",
+   "repo_size_kb": 22011
+  },
+  {
+   "instance_id": "tokio-rs__axum-682",
+   "dataset": "multilingual",
+   "language": "rust",
+   "repo": "tokio-rs/axum",
+   "base_commit": "5512ebcd23d261a2be5ee07676721b7637ffc054",
+   "repo_size_kb": 6520
+  },
+  {
+   "instance_id": "vuejs__core-11739",
+   "dataset": "multilingual",
+   "language": "ts",
+   "repo": "vuejs/core",
+   "base_commit": "cb843e0be31f9e563ccfc30eca0c06f2a224b505",
+   "repo_size_kb": 49230
+  },
+  {
+   "instance_id": "navidrome__navidrome-28389fb05e1523564dfc61fa43ed8eb8a10f938c",
+   "dataset": "pro",
+   "language": "go",
+   "repo": "navidrome/navidrome",
+   "base_commit": "5d8318f7b362c5b044f892f775d264a5d40e4e24",
+   "repo_size_kb": 74631
+  },
+  {
+   "instance_id": "navidrome__navidrome-31799662706fedddf5bcc1a76b50409d1f91d327",
+   "dataset": "pro",
+   "language": "go",
+   "repo": "navidrome/navidrome",
+   "base_commit": "537e2fc033b71a4a69190b74f755ebc352bb4196",
+   "repo_size_kb": 74631
+  },
+  {
+   "instance_id": "NodeBB__NodeBB-da0211b1a001d45d73b4c84c6417a4f1b0312575-vf2cf3cbd463b7ad942381f1c6d077626485a1e9e",
+   "dataset": "pro",
+   "language": "js",
+   "repo": "NodeBB/NodeBB",
+   "base_commit": "f8cfe64c7e5243ac394695293d7517b0b509a4b3",
+   "repo_size_kb": 115737
+  },
+  {
+   "instance_id": "qutebrowser__qutebrowser-f91ace96223cac8161c16dd061907e138fe85111-v059c6fdc75567943479b23ebca7c07b5e9a7f34c",
+   "dataset": "pro",
+   "language": "python",
+   "repo": "qutebrowser/qutebrowser",
+   "base_commit": "ebfe9b7aa0c4ba9d451f993e08955004aaec4345",
+   "repo_size_kb": 65061
+  },
+  {
+   "instance_id": "qutebrowser__qutebrowser-996487c43e4fcc265b541f9eca1e7930e3c5cf05-v2ef375ac784985212b1805e1d0431dc8f1b3c171",
+   "dataset": "pro",
+   "language": "python",
+   "repo": "qutebrowser/qutebrowser",
+   "base_commit": "03fa9383833c6262b08a5f7c4930143e39327173",
+   "repo_size_kb": 65061
+  },
+  {
+   "instance_id": "pallets__flask-5014",
+   "dataset": "verified",
+   "language": "python",
+   "repo": "pallets/flask",
+   "base_commit": "7ee9ceb71e868944a46e1ff00b506772a53a4f1d",
+   "repo_size_kb": 12227
+  },
+  {
+   "instance_id": "pytest-dev__pytest-10081",
+   "dataset": "verified",
+   "language": "python",
+   "repo": "pytest-dev/pytest",
+   "base_commit": "da9a2b584eb7a6c7e924b2621ed0ddaeca0a7bea",
+   "repo_size_kb": 43963
+  },
+  {
+   "instance_id": "sphinx-doc__sphinx-8721",
+   "dataset": "verified",
+   "language": "python",
+   "repo": "sphinx-doc/sphinx",
+   "base_commit": "82ef497a8c88f0f6e50d84520e7276bfbf65025d",
+   "repo_size_kb": 109967
+  },
+  {
+   "instance_id": "sympy__sympy-16792",
+   "dataset": "verified",
+   "language": "python",
+   "repo": "sympy/sympy",
+   "base_commit": "09786a173e7a0a488f46dd6000177c23e5d24eed",
+   "repo_size_kb": 198188
+  },
+  {
+   "instance_id": "psf__requests-1921",
+   "dataset": "verified",
+   "language": "python",
+   "repo": "psf/requests",
+   "base_commit": "3c88e520da24ae6f736929a750876e7654accc3d",
+   "repo_size_kb": 13640
+  }
+ ]
+}
