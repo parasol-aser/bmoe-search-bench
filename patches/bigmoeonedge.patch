@@ -1,8 +1,19 @@
 diff --git a/core/include/bmoe/config.h b/core/include/bmoe/config.h
-index fc47ef1..c363c45 100644
+index fc47ef1..e5d29ed 100644
 --- a/core/include/bmoe/config.h
 +++ b/core/include/bmoe/config.h
-@@ -137,6 +137,21 @@ struct MoeStreamConfig {
+@@ -129,6 +129,10 @@ struct MoeStreamConfig {
+     //   the cache's slots by this many reader lanes, instead of copied from the mapping. 0 copies
+     //   from the mapping.
+     int device_cache_fill_lanes = 0;
++    // Let the OS keep the file pages of expert reads for the first quarter of the layers, so a
++    // repeated miss there may be served from RAM. That memory is the OS file cache: reclaimable
++    // and not in the process footprint. The bytes read, and so the answer, are the same.
++    bool device_cache_buffered_reads = false;
+     // - debug: every fill started in the background (the read-ahead) first fills its slot with
+     //   ones and waits this long before it reads, so a lookup that reads a slot before its fill
+     //   lands computes garbage, and the gates catch it (G25h). 0 is off; never for a real run.
+@@ -137,6 +141,21 @@ struct MoeStreamConfig {
      // - read-ahead: the next layer's router, applied to this layer's input, names this many experts
      //   per token that are filled while this layer computes. 0 is off.
      int device_cache_read_ahead = 0;
@@ -24,7 +35,7 @@ index fc47ef1..c363c45 100644
      // EXPERIMENTAL: the device cache lives in the compute buffer past what small batches use, and a prompt's
      // wide passes take that memory while they run; the cache empties before each and refills from the
      // misses after (llama_context_params::moe_cache_lend). One reservation serves the prompt and the
-@@ -474,6 +489,9 @@ struct MoeStreamConfig {
+@@ -474,6 +493,9 @@ struct MoeStreamConfig {
      static constexpr float substitute_lambda_max = 1.0f;      // the whole score range: residency always wins
      static constexpr float device_cache_cpu_share_max = 1.0f; // every miss on the host: the cache stops learning
      static constexpr int device_cache_read_ahead_max = 64; // a layer's worth of experts on the widest routers measured
@@ -34,7 +45,7 @@ index fc47ef1..c363c45 100644
  };
  
  // Where the draft tokens of a speculative step come from. The verify half of the loop is identical
-@@ -544,6 +562,18 @@ struct SpecConfig {
+@@ -544,6 +566,18 @@ struct SpecConfig {
      // at decode, a prompt chunk in pieces this wide at prefill (Session::open, and the placement
      // probe that fits it beside the target).
      static constexpr int draft_context_ubatch = 32;
@@ -53,7 +64,25 @@ index fc47ef1..c363c45 100644
  
      // MTP and drafter. Confidence floor for continuing to draft, as the head's own probability for the
      // token it is proposing. At 0 the head is asked for draft_max tokens unconditionally, however
-@@ -1057,6 +1087,9 @@ template <class Config> Config held_on_cores(Config cfg) {
+@@ -902,6 +936,17 @@ struct RunConfig {
+     // where the memory takes it (choose_graph_width). The same figure the planner bounds a device at
+     // (PlannerPolicy::ubatch_max_device), for a different reason.
+     static constexpr int ubatch_auto_max = 8192;
++
++    // The logical batch: the most prompt tokens handed to one llama_decode, split there into
++    // graphs of graph_width(). 0 = the context, so any prompt that fits it is one call. The draft
++    // head's hidden-state rows are reserved for a whole batch on the device (n_embd x n_batch
++    // floats: 1 GiB for Qwen4 at a 32768 context), so a batch as wide as the graph hands that back
++    // to the expert cache; the graphs, and so the answer, are the same.
++    int n_batch = 0;
++    int batch_size() const {
++        // dt:cfg.batch-size
++        return n_batch > 0 && n_batch < n_ctx ? n_batch : n_ctx;
++    }
+     // The narrowest graph an image allows: 0 without a projector or without a cap on an image's
+     // tokens. Some projectors' image tokens attend to each other both ways, and llama.cpp then takes
+     // the whole image in one pass of the graph, so an image wider than the graph cannot be decoded.
+@@ -1057,6 +1102,9 @@ template <class Config> Config held_on_cores(Config cfg) {
      cfg.moe.device_cache_fill_lanes = 0;
      cfg.moe.device_cache_fill_delay_us = 0;
      cfg.moe.device_cache_read_ahead = 0;
@@ -90,8 +119,21 @@ index c606015..9317702 100644
      return d;
  }
  
+diff --git a/core/src/engine/runtime.cpp b/core/src/engine/runtime.cpp
+index 44ce757..8f577ef 100644
+--- a/core/src/engine/runtime.cpp
++++ b/core/src/engine/runtime.cpp
+@@ -39,7 +39,7 @@ SessionConfig session_config_from(const RunConfig & cfg) {
+     sc.image_max_tokens = cfg.image_max_tokens;
+     sc.n_threads = cfg.n_threads;
+     sc.n_ctx = cfg.n_ctx;
+-    sc.n_batch = cfg.n_ctx;          // one-batch prefill for any prompt that fits the context
++    sc.n_batch = cfg.batch_size();   // 0: one-batch prefill for any prompt that fits the context
+     sc.n_ubatch = cfg.graph_width(); // never 0 here: the default width is RunConfig's to decide
+     sc.ctx_checkpoints = cfg.ctx_checkpoints;
+     sc.checkpoint_min_step = cfg.checkpoint_min_step;
 diff --git a/core/src/engine/session.cpp b/core/src/engine/session.cpp
-index cca061d..f407904 100644
+index cca061d..9e47059 100644
 --- a/core/src/engine/session.cpp
 +++ b/core/src/engine/session.cpp
 @@ -72,8 +72,12 @@ namespace {
@@ -195,7 +237,17 @@ index cca061d..f407904 100644
          cparams.moe_cache_lend = cfg.moe.device_cache_lend;
      }
  
-@@ -1813,9 +1842,9 @@ bool Session::Impl::init_speculation(Opening & o) {
+@@ -1688,7 +1717,8 @@ bool Session::Impl::create_contexts(Opening & o) {
+     // the device's memory (moe/cache_fill.h); refused elsewhere, and the misses are copied as before.
+     if (device_cache_armed && cfg.moe.device_cache_fill_lanes > 0) {
+         cache_fill =
+-            CacheFill::install(c, cfg.model_path, cfg.moe.device_cache_fill_lanes, cfg.moe.device_cache_fill_delay_us);
++            CacheFill::install(c, cfg.model_path, cfg.moe.device_cache_fill_lanes, cfg.moe.device_cache_fill_delay_us,
++                               cfg.moe.device_cache_buffered_reads);
+         log_printf(LogLevel::Info,
+                    cache_fill ? "device expert cache filled in place from the file, %d lanes\n"
+                               : "device expert cache: in-place fill refused (%d lanes asked), misses copied\n",
+@@ -1813,9 +1843,9 @@ bool Session::Impl::init_speculation(Opening & o) {
      // lets the n-gram source reuse the whole verify half without a draft context.
      if (cfg.spec.enabled()) {
          // One batch for the session, wide enough for the larger of its two roles.
@@ -207,7 +259,7 @@ index cca061d..f407904 100644
      }
      // The window a checkpoint is judged against is the attention's, and a memory with a recurrent
      // part reports that part's one position as its minimum, never the window's start: such a model
-@@ -3392,6 +3421,7 @@ struct Session::Impl::Turn {
+@@ -3392,6 +3422,7 @@ struct Session::Impl::Turn {
      // one batch, and what that decode cost.
      struct Step {
          int n_draft = 0;
@@ -215,7 +267,7 @@ index cca061d..f407904 100644
          double draft_s = 0.0; // this group's drafting + catch-up
          bool wide = false;
          double overhead = 0.0; // everything since the previous decode returned
-@@ -3571,6 +3601,9 @@ struct Session::Impl::Turn {
+@@ -3571,6 +3602,9 @@ struct Session::Impl::Turn {
              // A grammar holds the answer from its first token, so the model is asked not to reason first.
              prefilled_answer =
                  detail::build_turn_inputs(inputs, im.chat_history, req.think && req.grammar.empty(), im.think_ctl);
@@ -225,7 +277,7 @@ index cca061d..f407904 100644
              // The tools go to the template, which writes them in the syntax this model was trained
              // on, and the parser built from the same call reads the model's calls back out.
              if (replace)
-@@ -3854,7 +3887,14 @@ struct Session::Impl::Turn {
+@@ -3854,7 +3888,14 @@ struct Session::Impl::Turn {
          // llama_decode, a batch would be split into ubatches whose last one could be one token wide —
          // the shape of the decode graph that follows, which llama.cpp would then reuse without
          // re-scheduling it.
@@ -241,7 +293,7 @@ index cca061d..f407904 100644
          arena_read0 = im.prefill ? im.prefill->arena_read_bytes() : 0;
          arena_cache0 = im.prefill ? im.prefill->arena_cache_bytes() : 0;
          arena_stall0 = im.prefill ? im.prefill->arena_stall_seconds() : 0.0;
-@@ -4090,7 +4130,26 @@ struct Session::Impl::Turn {
+@@ -4090,7 +4131,26 @@ struct Session::Impl::Turn {
          const auto d0 = clock_t_::now();
          const uint64_t db0 = moe.enabled ? im.source.stats().read_bytes : 0;
          im.draft_buf.clear();
@@ -269,7 +321,7 @@ index cca061d..f407904 100644
              common_speculative_draft_params & dp =
                  common_speculative_get_draft_params(im.draft_driver.get(), /*seq*/ 0);
              dp.drafting = true;
-@@ -4122,6 +4181,7 @@ struct Session::Impl::Turn {
+@@ -4122,6 +4182,7 @@ struct Session::Impl::Turn {
          im.mtp_drafted += s.n_draft;
          if (s.n_draft > 0) ++im.drafted_steps;
          s.draft_s += secs(d0, clock_t_::now());
@@ -277,7 +329,7 @@ index cca061d..f407904 100644
          if (moe.enabled) im.mtp_draft_read_bytes += im.source.stats().read_bytes - db0;
          return true;
      }
-@@ -4209,6 +4269,7 @@ struct Session::Impl::Turn {
+@@ -4209,6 +4270,7 @@ struct Session::Impl::Turn {
          }
          if (!spec_on) return true;
          im.mtp_accepted += s.n_acc;
@@ -285,7 +337,7 @@ index cca061d..f407904 100644
  
          // Catch the draft context up on the ACCEPTED PREFIX ONLY.
          //
-@@ -4235,6 +4296,7 @@ struct Session::Impl::Turn {
+@@ -4235,6 +4297,7 @@ struct Session::Impl::Turn {
              if (!common_speculative_process(im.draft_driver.get(), to_common_batch(im.mtp_batch)))
                  return fail(RunError::Failed, "the draft context failed to process the verify batch");
              s.draft_s += secs(p0, clock_t_::now());
@@ -293,7 +345,7 @@ index cca061d..f407904 100644
              if (moe.enabled) im.mtp_draft_read_bytes += im.source.stats().read_bytes - pb0;
          }
          im.mtp_draft_seconds += s.draft_s;
-@@ -4545,6 +4607,12 @@ struct Session::Impl::Turn {
+@@ -4545,6 +4608,12 @@ struct Session::Impl::Turn {
          s.drafted_steps = im.drafted_steps - mtp0_drafted_steps;
          s.mtp_draft_s_per_token = n_gen > 0 ? (im.mtp_draft_seconds - mtp0_draft_s) / n_gen : 0.0;
          s.mtp_draft_read_mib = (double) (im.mtp_draft_read_bytes - mtp0_draft_bytes) / (1024.0 * 1024.0);
@@ -306,11 +358,108 @@ index cca061d..f407904 100644
          if (moe.predict_log) {
              // Session totals, not a per-generation delta: these are an accuracy estimate, and every
              // turn's routings are equally valid samples of it. See RunSummary.
+diff --git a/core/src/moe/cache_fill.cpp b/core/src/moe/cache_fill.cpp
+index 61a48e8..c2a1af7 100644
+--- a/core/src/moe/cache_fill.cpp
++++ b/core/src/moe/cache_fill.cpp
+@@ -2,6 +2,7 @@
+ 
+ #include "../io/file_reader.h"
+ #include "gguf_offsets.h"
++#include "tensor_names.h"
+ 
+ #include "ggml.h"
+ #include "llama.h"
+@@ -25,6 +26,7 @@ struct CacheFill::Impl {
+     std::vector<std::unique_ptr<FileReader>> readers;                       // one per shard
+     std::unordered_map<const ggml_tensor *, std::pair<int, uint64_t>> base; // tensor -> shard, data offset
+ 
++    int buffered_layer_limit = 0;
+     std::vector<std::thread> lanes;
+     std::mutex m;
+     std::condition_variable cv, done_cv;
+@@ -83,7 +85,11 @@ struct CacheFill::Impl {
+             if (o == off.off_by_name.end() || f == off.file_by_name.end()) {
+                 return false;
+             }
+-            it = base.emplace(w, std::make_pair(f->second, o->second)).first;
++            int reader = f->second;
++            const int layer = tensor_names::block_layer(name.c_str());
++            if (layer >= 0 && layer < buffered_layer_limit)
++                reader += (int) off.shard_paths.size();
++            it = base.emplace(w, std::make_pair(reader, o->second)).first;
+         }
+         out = it->second;
+         return true;
+@@ -142,22 +148,27 @@ CacheFill::CacheFill(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
+ CacheFill::~CacheFill() = default;
+ 
+ std::unique_ptr<CacheFill>
+-CacheFill::install(llama_context * ctx, const std::string & model_path, int lanes, int async_delay_us) {
++CacheFill::install(llama_context * ctx, const std::string & model_path, int lanes, int async_delay_us,
++                   bool buffered_reads) {
+     if (ctx == nullptr || lanes <= 0) {
+         return nullptr;
+     }
+     auto impl = std::make_unique<Impl>();
+     impl->async_delay_us = async_delay_us;
+-    impl->off = read_gguf_offsets(model_path.c_str());
++    auto meta = read_gguf_meta(model_path.c_str());
++    impl->buffered_layer_limit = buffered_reads ? meta.info.n_block / 4 : 0;
++    impl->off = std::move(meta.offsets);
+     if (impl->off.shard_paths.empty()) {
+         return nullptr;
+     }
+-    for (const auto & path : impl->off.shard_paths) {
++    for (int pass = 0; pass <= int(impl->buffered_layer_limit > 0); ++pass) {
++      for (const auto & path : impl->off.shard_paths) {
+         auto r = std::make_unique<FileReader>();
+-        if (!r->open(path, lanes, /*direct=*/true, /*max_read=*/8u << 20)) {
++        if (!r->open(path, lanes, /*direct=*/pass == 0, /*max_read=*/8u << 20)) {
+             return nullptr;
+         }
+         impl->readers.push_back(std::move(r));
++      }
+     }
+     for (int i = 0; i < lanes; ++i) {
+         impl->lanes.emplace_back([p = impl.get(), i] { p->work(i); });
+diff --git a/core/src/moe/cache_fill.h b/core/src/moe/cache_fill.h
+index 62c8eef..a250442 100644
+--- a/core/src/moe/cache_fill.h
++++ b/core/src/moe/cache_fill.h
+@@ -22,7 +22,8 @@ public:
+     // async_delay_us > 0 (debug) holds every background fill that long before it reads (see
+     // MoeStreamConfig::device_cache_fill_delay_us).
+     static std::unique_ptr<CacheFill>
+-    install(llama_context * ctx, const std::string & model_path, int lanes, int async_delay_us = 0);
++    install(llama_context * ctx, const std::string & model_path, int lanes, int async_delay_us = 0,
++            bool buffered_reads = false);
+     ~CacheFill();
+ 
+     CacheFill(const CacheFill &) = delete;
 diff --git a/core/src/params.cpp b/core/src/params.cpp
-index a856e4f..9331f57 100644
+index a856e4f..69ce9ae 100644
 --- a/core/src/params.cpp
 +++ b/core/src/params.cpp
-@@ -630,6 +630,51 @@ std::vector<ParamDesc> build() {
+@@ -575,6 +575,17 @@ std::vector<ParamDesc> build() {
+                     "misses straight from the model file into it. 0 is off.";
+         t.push_back(d);
+     }
++    {
++        ParamDesc d = row("device-cache-buffered-reads", "Buffered device cache reads", G::Cache, L::Experimental,
++                          "Let the OS cache the model file pages that the device cache fill lanes read for the "
++                          "first quarter of the layers. Repeated misses there may then be served from RAM. Uses "
++                          "additional reclaimable system memory, outside the engine's footprint.");
++        d.type = ParamType::Bool;
++        d.flag.clear();
++        d.switches = {{"--device-cache-buffered-reads", "true"}, {"--no-device-cache-buffered-reads", "false"}};
++        bind_bool(d, [](RunConfig & c) -> bool & { return c.moe.device_cache_buffered_reads; });
++        t.push_back(d);
++    }
+     {
+         ParamDesc d = row("device-cache-fill-delay-us", "Device cache fill delay", G::Diagnostics, L::Debug,
+                           "debug: Every fill of the device expert cache started in the background (the "
+@@ -630,6 +641,51 @@ std::vector<ParamDesc> build() {
          d.details = "Experimental: guesses the next layer's experts and fetches them early. 0 is off.";
          t.push_back(d);
      }
@@ -362,7 +511,27 @@ index a856e4f..9331f57 100644
      {
          ParamDesc d = row("io-threads", "Read lanes", G::Streaming, L::Advanced,
                            "Parallel expert-read lanes, including the calling thread. 1 is the serial baseline.");
-@@ -1369,6 +1414,34 @@ std::vector<ParamDesc> build() {
+@@ -913,6 +969,19 @@ std::vector<ParamDesc> build() {
+                     "change how fast the answer is written.";
+         t.push_back(d);
+     }
++    {
++        ParamDesc d = row("batch", "Prompt batch", G::Memory, L::Advanced,
++                          "Most prompt tokens handed to the model in one call (0 = the context). Each call is "
++                          "split into graphs of --ubatch; the draft head reserves its rows for a whole call on "
++                          "the device, so a batch as wide as --ubatch hands that memory back to the expert cache.");
++        d.value_hint = "N";
++        bounds(d, 0, RunConfig::tokens_max, "tokens");
++        special(d, "0", "as wide as the context");
++        bind_int(d, [](RunConfig & c) -> int & { return c.n_batch; });
++        d.details = "A long prompt is then taken in several calls instead of one. The graphs, and so the answer, "
++                    "do not change.";
++        t.push_back(d);
++    }
+     {
+         ParamDesc d = row("ctx-checkpoints", "Context checkpoints", G::Memory, L::Advanced,
+                           "Copies of the context state that cannot be cut anywhere (a recurrent state, a "
+@@ -1369,6 +1438,34 @@ std::vector<ParamDesc> build() {
          bind_float(d, [](RunConfig & c) -> float & { return c.spec.draft_p_min; });
          t.push_back(d);
      }
@@ -397,6 +566,28 @@ index a856e4f..9331f57 100644
      {
          ParamDesc d = row("ngram-min-match", "N-gram min match", G::Speculation, L::Advanced,
                            "N-gram only: shortest run of matching tokens allowed to draft.");
+diff --git a/docs/decision-tree.md b/docs/decision-tree.md
+index 332a513..2f0deff 100644
+--- a/docs/decision-tree.md
++++ b/docs/decision-tree.md
+@@ -108,7 +108,16 @@ flowchart LR
+ - An image model's floor is `graph_width_floor()`: `image_max_tokens`, capped at `n_ctx`. It raises
+   the default but never a width the caller set.
+ - The result is capped at `n_ctx`. `session_config_from` (`core/src/engine/runtime.cpp`) makes it
+-  the session's `n_ubatch`, and makes `n_batch = n_ctx`.
++  the session's `n_ubatch`, and `batch_size()` (below) its `n_batch`.
++
++#### `cfg.batch-size` — How many prompt tokens one llama_decode call takes
++- parent: —
++- code: `core/include/bmoe/config.h` · `batch_size`
++- condition: `return n_batch > 0 && n_batch < n_ctx ? n_batch : n_ctx;`
++- An `n_batch` that was set (`--batch`) and is under the context is the batch; otherwise the batch
++  is the context, so any prompt that fits it is one call.
++- The draft head reserves its hidden-state rows for one call on the device, so a batch as wide as
++  the graph hands that memory to the expert cache. The graphs, and so the answer, do not change.
+ 
+ #### `cfg.wide-matmuls` — May llama.cpp move a wide host matmul to a device?
+ - parent: —
 diff --git a/server/chat_turn.h b/server/chat_turn.h
 index adaca10..c17dabf 100644
 --- a/server/chat_turn.h
@@ -467,3 +658,23 @@ index 846d1be..9c731a4 100644
      }
  
      out.stream = body.contains("stream") && body["stream"].is_boolean() && body["stream"].get<bool>();
+diff --git a/tests/moe_gates.cpp b/tests/moe_gates.cpp
+index de9b5b9..6801ef2 100644
+--- a/tests/moe_gates.cpp
++++ b/tests/moe_gates.cpp
+@@ -571,6 +571,15 @@ static int g25h_compare(const std::string & model, const std::string & dev_name)
+     } else {
+         fails += check("G25h a) device cache filled in place, read ahead == model held whole", s_whole, s_a);
+         fails += check("G25h c) the same lent to a wide prompt == model held whole", s_whole_w, s_c);
++        RunConfig buffered = filled;
++        buffered.moe.device_cache_buffered_reads = true;
++        std::string s_buffered;
++        if (gen(buffered, s_buffered, err)) {
++            fails += check("G25h buffered file reads == direct file reads", s_a, s_buffered);
++        } else {
++            std::printf("[FAIL] G25h buffered reads on %s failed: %s\n", dev_name.c_str(), err.c_str());
++            ++fails;
++        }
+         // d) warmed at load, in place, with more experts than it holds, then read ahead as in a).
+         RunConfig filled_warm = filled;
+         filled_warm.moe.device_cache_warm = true;

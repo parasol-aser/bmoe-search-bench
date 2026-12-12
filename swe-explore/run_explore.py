@@ -641,6 +641,14 @@ def run_instance(inst: dict, repo_root: Path, args: argparse.Namespace) -> tuple
                       read_max_lines=args.read_max_lines)
 
     system = SYSTEM_PROMPT.format(top_k=args.top_k, max_turns=args.max_turns, read_max_lines=args.read_max_lines)
+    if args.focused_search:
+        system += """
+
+Aim to submit in about six turns. Use more when needed to verify the root cause.
+Start with a distinctive symbol from the issue. Scope grep to likely source paths.
+Read targeted ranges of 30-50 lines around matches. Group independent lookups in one turn.
+Include all relevant implementation regions you found, including related callers and definitions.
+Keep reasoning brief and omit narration."""
     if text_mode:
         docs = "\n".join(f"- {s['function']['name']}: {s['function']['description']} "
                          f"arguments: {json.dumps(s['function']['parameters']['properties'])}" for s in schemas)
@@ -901,6 +909,8 @@ def main() -> None:
                     help="prompt + completion tokens per request; the conversation is trimmed to fit")
     ap.add_argument("--chars-per-token", type=float, default=3.0,
                     help="initial estimate; recalibrated from the server's usage after every request")
+    ap.add_argument("--focused-search", action="store_true",
+                    help="prompt for targeted reads and grouped searches without changing the turn limit")
     ap.add_argument("--tool-output-chars", type=int, default=6000)
     ap.add_argument("--read-max-lines", type=int, default=150)
     ap.add_argument("--issue-max-chars", type=int, default=16000)

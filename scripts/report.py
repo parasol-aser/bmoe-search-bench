@@ -76,8 +76,8 @@ def swe(tags):
         pre, gen = speeds([p.get("timings") or {} for p in ps])
         rows.append([t] + [fmt(mean([r["metrics"].get(k) for r in rs])) for _, k in SWE_COLS]
                     + [sum(1 for p in ps if p.get("status") == "forced_submit"), fmt(mean([p.get("turns") for p in ps]), 1),
-                       fmt(mean([p.get("wall_time_s") for p in ps]) / 60 if ps else None, 1), fmt(pre, 0), fmt(gen, 1)])
-    head = ["model"] + [c for c, _ in SWE_COLS] + ["forced", "turns", "min/item", "prefill tok/s", "decode tok/s"]
+                       fmt(mean([p.get("wall_time_s") for p in ps]) if ps else None, 1), fmt(pre, 0), fmt(gen, 1)])
+    head = ["model"] + [c for c, _ in SWE_COLS] + ["forced", "turns", "s/item", "prefill tok/s", "decode tok/s"]
     return f"Items every model finished: {len(common)}\n\n" + table(head, rows) + "\n"
 
 

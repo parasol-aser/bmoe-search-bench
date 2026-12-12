@@ -94,6 +94,27 @@ are for testing only.
     kernels). Off: `GGML_METAL_MUL_MAT_SILU_DISABLE=1`.
   - The steps of a fused kernel are kept from being rewritten as one expression by the shader compiler (a value
     XORed with a zero it cannot see), which is what keeps the rounding, and so the answers, unchanged.
+- **Sparse attention kernel for Qwen4** (`fa_aux.metal`, `ggml-metal-ops.cpp`): the full-attention layers attend
+  to the 2,051 cells their indexer picks. The new kernel takes the 8 query heads that share a 16-bit KV head
+  together, as matrix tiles, where the old one ran one head at a time. Prompts of 2.9k / 9.3k / 21.3k tokens:
+  2.74 / 9.05 / 20.6 s → 2.55 / 8.23 / 18.5 s of GPU time. It rounds differently, so greedy answers can change
+  (so do they between the old sparse and dense kernels). Used for prompt batches of 16 or more tokens with a
+  16-bit KV cache; `test-backend-ops` has the cases.
+- **Q5_K matrix-vector for 512-wide rows** (`mul_mv.metal`, `ggml-metal-device.cpp`, exact): the experts' down
+  projection (2048 x 512, Q5_K in 32 of Qwen4's 40 layers) has 2 blocks per row, which left half of each SIMD group
+  idle. Those lanes now take a second row, and each row's sums are moved back to the lanes they had before the sum,
+  so the answer is the same (md5 unchanged with the kernel on and off). 3-token verify: 112.6 → 61.7 µs per layer;
+  decode with every expert resident 10.01 → 9.36 ms per token at an 11k context.
+- **Convolution kernel for few-token steps** (`ssm.metal`, `ggml-metal-ops.cpp`, exact): the gated delta net's
+  short convolution with 8 or fewer tokens runs one thread per output, 11.31 → 10.97 ms per decoded token.
+- **`--batch N`** (`config.h`, `params.cpp`, `runtime.cpp`): the most prompt tokens per `llama_decode` call
+  (default: the context). The MTP head reserves hidden-state rows for one call, 1 GiB at 32k for Qwen4, so
+  `--batch 4096` returns about 900 MiB to the expert cache. Answers are unchanged.
+- **`--device-cache-buffered-reads`** (`cache_fill.cpp`, `config.h`, `params.cpp`, `runtime.cpp`; off by default):
+  the fill lanes read the experts of the first quarter of the layers through the OS file cache instead of with
+  `F_NOCACHE`, so a repeated miss there may come from RAM. The bytes are the same (gate G25h checks buffered
+  against direct reads). The file cache is reclaimable and outside the process footprint. Qwen4 at 16 GB: prompts
+  545 → 622 tok/s on the 20 SWE-Explore items.
 - **Faster argmax** (`session.cpp`, exact): greedy sampling scans the 248,320 logits in 16 lanes, 284 → 27 µs.
 - **`GGML_METAL_DOUBLE_OPS=",OP,OP,"`** or `"*"` (environment, diagnosis only): encodes the named operations twice,
   so the difference in GPU time per pass is their cost. Answers are unchanged. `GGML_METAL_PROFILE_MIN=N` profiles

@@ -16,3 +16,5 @@ swe-explore/paper/
 # benchmark results
 runs/
 results.md
+# ContextBench: local items, gold answers and checkouts (README, ContextBench)
+contextbench/
